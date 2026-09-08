@@ -4,6 +4,7 @@
 package metrics
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -275,46 +276,47 @@ func setOvnControllerConfigurationMetrics(ovsDBClient libovsdbclient.Client) (er
 	// OVN 24.09+ probe interval configs may not be set (disabled by default).
 	// Check for empty values to maintain backward compatibility.
 	// See: https://www.ovn.org/en/releases/24.09/
-	openflowProbeField := openvSwitch.ExternalIDs["ovn-bridge-remote-probe-interval"]
+	openflowProbeField := openvSwitch.ExternalIDs[types.OVNOpenFlowProbeExternalID]
+	metricOpenFlowProbeInterval.Set(0)
 	if openflowProbeField != "" {
 		openflowProbeVal := parseMetricToFloat(types.MetricOvnSubsystemController, "ovn-bridge-remote-probe-interval", openflowProbeField)
 		metricOpenFlowProbeInterval.Set(openflowProbeVal)
 	}
 
-	remoteProbeField := openvSwitch.ExternalIDs["ovn-remote-probe-interval"]
+	remoteProbeField := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-remote-probe-interval")]
 	if remoteProbeField != "" {
 		remoteProbeValue := parseMetricToFloat(types.MetricOvnSubsystemController, "ovn-remote-probe-interval", remoteProbeField)
 		metricRemoteProbeInterval.Set(remoteProbeValue / 1000)
 	}
 
 	var ovnMonitorValue float64
-	ovnMonitorField := openvSwitch.ExternalIDs["ovn-monitor-all"]
+	ovnMonitorField := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-monitor-all")]
 	if ovnMonitorField == "true" {
 		ovnMonitorValue = 1
 	}
 	metricMonitorAll.Set(ovnMonitorValue)
 
 	// To update not only values but also labels for metrics, we use Reset() to delete previous labels+value
-	encapIPValue := openvSwitch.ExternalIDs["ovn-encap-ip"]
+	encapIPValue := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-encap-ip")]
 	metricEncapIP.Reset()
 	metricEncapIP.WithLabelValues(encapIPValue).Set(1)
 
-	encapTypeValue := openvSwitch.ExternalIDs["ovn-encap-type"]
+	encapTypeValue := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-encap-type")]
 	metricEncapType.Reset()
 	metricEncapType.WithLabelValues(encapTypeValue).Set(1)
 
-	ovnRemoteValue := openvSwitch.ExternalIDs["ovn-remote"]
+	ovnRemoteValue := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-remote")]
 	metricSbConnectionMethod.Reset()
 	metricSbConnectionMethod.WithLabelValues(ovnRemoteValue).Set(1)
 
 	var ovnNodePortValue = 1
-	nodePortField := openvSwitch.ExternalIDs["ovn-k8s-node-port"]
+	nodePortField := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-k8s-node-port")]
 	if nodePortField == "false" {
 		ovnNodePortValue = 0
 	}
 	metricOvnNodePortEnabled.Set(float64(ovnNodePortValue))
 
-	bridgeMappingValue := openvSwitch.ExternalIDs["ovn-bridge-mappings"]
+	bridgeMappingValue := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-bridge-mappings")]
 	metricBridgeMappings.Reset()
 	metricBridgeMappings.WithLabelValues(bridgeMappingValue).Set(1)
 
@@ -322,28 +324,42 @@ func setOvnControllerConfigurationMetrics(ovsDBClient libovsdbclient.Client) (er
 }
 
 func getPortCount(ovsDBClient libovsdbclient.Client, portType string) float64 {
-	var portCount float64
-	p := func(item *vswitchd.Interface) bool {
-		return item.Type == portType
+	bridgeName := util.GetOVSIntegrationBridgeName()
+	ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
+	defer cancel()
+
+	var interfaceQuery libovsdbclient.ConditionalAPI
+	if portType == "patch" {
+		// Count the peer ports pointing to the integration bridge.
+		interfaceQuery = ovsDBClient.WhereCache(func(iface *vswitchd.Interface) bool {
+			return iface.Type == "patch" && strings.HasSuffix(iface.Name, "-to-"+bridgeName)
+		})
+	} else {
+		bridge, err := ovsops.GetBridge(ovsDBClient, bridgeName)
+		if err != nil {
+			klog.Errorf("Failed to get integration bridge %s for %s port count: %v", bridgeName, portType, err)
+			return 0
+		}
+		var ports []*vswitchd.Port
+		if err := ovsDBClient.WhereCacheByUUIDs(func(*vswitchd.Port) bool { return true }, bridge.Ports...).List(ctx, &ports); err != nil {
+			klog.Errorf("Failed to get ports on integration bridge %s: %v", bridgeName, err)
+			return 0
+		}
+		var interfaceIDs []string
+		for _, port := range ports {
+			interfaceIDs = append(interfaceIDs, port.Interfaces...)
+		}
+		interfaceQuery = ovsDBClient.WhereCacheByUUIDs(func(iface *vswitchd.Interface) bool {
+			return iface.Type == portType
+		}, interfaceIDs...)
 	}
 
-	intfList, err := ovsops.FindInterfacesWithPredicate(ovsDBClient, p)
-	if err != nil {
-		klog.Errorf("Failed to get %s interface count: %v", portType, err)
+	var interfaces []*vswitchd.Interface
+	if err := interfaceQuery.List(ctx, &interfaces); err != nil {
+		klog.Errorf("Failed to get %s interface count for integration bridge %s: %v", portType, bridgeName, err)
 		return 0
 	}
-	if portType == "patch" {
-		for _, intf := range intfList {
-			if strings.Contains(intf.Name, "br-int") {
-				portCount++
-			}
-
-		}
-	} else {
-		portCount = float64(len(intfList))
-	}
-
-	return portCount
+	return float64(len(interfaces))
 }
 
 // updateSBDBConnectionMetric updates the connection status with southbound database
@@ -405,10 +421,11 @@ func RegisterOvnControllerMetrics(ovsDBClient libovsdbclient.Client, ovnRegistry
 			Name:      "integration_bridge_openflow_total",
 			Help:      "The total number of OpenFlow flows in the integration bridge.",
 		}, func() float64 {
-			stdout, stderr, err := util.RunOVSOfctl("-t", "5", "dump-aggregate", "br-int")
+			bridgeName := util.GetOVSIntegrationBridgeName()
+			stdout, stderr, err := util.RunOVSOfctl("-t", "5", "dump-aggregate", bridgeName)
 			if err != nil {
-				klog.Errorf("Failed to get flow count for br-int, stderr(%s): (%v)",
-					stderr, err)
+				klog.Errorf("Failed to get flow count for %s, stderr(%s): (%v)",
+					bridgeName, stderr, err)
 				return 0
 			}
 			for _, kvPair := range strings.Fields(stdout) {
@@ -436,7 +453,7 @@ func RegisterOvnControllerMetrics(ovsDBClient libovsdbclient.Client, ovnRegistry
 			Namespace: types.MetricOvnNamespace,
 			Subsystem: types.MetricOvnSubsystemController,
 			Name:      "integration_bridge_geneve_ports",
-			Help:      "Captures the number of geneve ports that are on br-int OVS bridge.",
+			Help:      "Number of Geneve interfaces on the configured OVS integration bridge.",
 		},
 		func() float64 {
 			return getPortCount(ovsDBClient, "geneve")

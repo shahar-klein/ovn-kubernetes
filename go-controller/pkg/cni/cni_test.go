@@ -32,6 +32,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	kubeapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
+	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
@@ -520,6 +521,34 @@ var _ = Describe("checkBridgeMapping", func() {
 		})
 	})
 
+	DescribeTable("when the chassis is named", func(ids map[string]string, wantMapping bool) {
+		previous := config.Default.OvnChassisName
+		DeferCleanup(func() { config.Default.OvnChassisName = previous })
+		config.Default.OvnChassisName = "blue-node"
+		ovsClient, cleanup, err := newOVSClientWithExternalIDs(ids)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(cleanup.Cleanup)
+
+		err = checkBridgeMapping(ovsClient, ovntypes.LocalnetTopology, networkName)
+		if wantMapping {
+			Expect(err).NotTo(HaveOccurred())
+		} else {
+			Expect(err).To(MatchError(`failed to find OVN bridge-mapping for network: "test-network"`))
+		}
+	},
+		Entry("uses its chassis mapping", map[string]string{
+			"ovn-bridge-mappings-blue-node": "test-network:br-blue",
+			"ovn-bridge-mappings":           "other:br-ex",
+		}, true),
+		Entry("rejects a legacy-only mapping", map[string]string{
+			"ovn-bridge-mappings": "test-network:br-ex",
+		}, false),
+		Entry("honors an explicitly empty chassis mapping", map[string]string{
+			"ovn-bridge-mappings-blue-node": "",
+			"ovn-bridge-mappings":           "test-network:br-ex",
+		}, false),
+	)
+
 	Context("when bridge mapping exists with direct network name", func() {
 		It("should return nil if the bridge mapping is found", func() {
 			ovsClient, ovsCleanup, err := newOVSClientWithExternalIDs(map[string]string{
@@ -539,6 +568,96 @@ var _ = Describe("checkBridgeMapping", func() {
 			Expect(checkBridgeMapping(ovsClient, ovntypes.LocalnetTopology, "my-physnet").Error()).To(
 				Equal(`failed to find OVN bridge-mapping for network: "my-physnet"`))
 		})
+	})
+})
+
+var _ = Describe("CNI ports on a configured integration bridge", func() {
+	const bridgeName = "br-blue"
+	const hostIface = "veth-new"
+	var links *utilMocks.NetLinkOps
+	var link *netlink.Dummy
+	var ifInfo *PodInterfaceInfo
+
+	BeforeEach(func() {
+		previous := config.Default.OvnBridgeName
+		DeferCleanup(func() { config.Default.OvnBridgeName = previous })
+		config.Default.OvnBridgeName = bridgeName
+		links = new(utilMocks.NetLinkOps)
+		oldLinks := util.GetNetLinkOps()
+		DeferCleanup(util.SetNetLinkOpMockInst, oldLinks)
+		util.SetNetLinkOpMockInst(links)
+		link = &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: hostIface}}
+		links.On("LinkByName", hostIface).Return(link, nil)
+		ifInfo = &PodInterfaceInfo{NetName: ovntypes.DefaultNetworkName, NADKey: ovntypes.DefaultNetworkName}
+	})
+
+	It("uses ovs-vsctl on the configured bridge for ADD, retry cleanup and DEL", func(ctx SpecContext) {
+		exec := testing.NewFakeExec()
+		Expect(SetExec(exec)).To(Succeed())
+		DeferCleanup(ResetRunner)
+		const add = "ovs-vsctl --timeout=30 --may-exist add-port br-blue veth-new other_config:transient=true" +
+			" -- set interface veth-new external_ids:attached_mac= external_ids:iface-id=ns_pod external_ids:iface-id-ver= external_ids:sandbox=sandbox" +
+			" -- --if-exists remove interface veth-new external_ids " + ovntypes.NetworkExternalID +
+			" -- --if-exists remove interface veth-new external_ids " + ovntypes.NADExternalID +
+			" -- --if-exists remove interface veth-new external_ids " + ovntypes.LegacyNetworkExternalID
+		exec.AddFakeCmds([]*testing.ExpectedCmd{
+			{Cmd: genOVSGetCmd("bridge", bridgeName, "datapath_type", "")},
+			{Cmd: genOVSFindCmd("30", "Interface", "name", "external-ids:iface-id=ns_pod"), Output: "veth-old\nveth-new"},
+			{Cmd: "ovs-vsctl --timeout=30 --with-iface del-port br-blue veth-old"},
+			{Cmd: genOVSFindCmd("30", "Interface", "external_ids", "name="+hostIface)},
+			{Cmd: genOVSGetCmd("Open_vSwitch", ".", "other_config", "hw-offload")},
+			{Cmd: add, Err: fmt.Errorf("first add failed")},
+			{Cmd: "ovs-vsctl --timeout=30 --if-exists del-port br-blue veth-new"},
+			{Cmd: add},
+			{Cmd: genOVSFindCmd("30", "interface", "name", "external-ids:sandbox=sandbox")},
+			{Cmd: genOVSFindCmd("30", "qos", "_uuid", "external-ids:sandbox=sandbox")},
+			{Cmd: genOVSGetCmd("Interface", hostIface, "external-ids", "iface-id") + " external-ids:ovn-installed", Output: "ns_pod\ntrue"},
+			{Cmd: "ovs-vsctl --timeout=30 del-port br-blue veth-new"},
+		})
+
+		Expect(ConfigureOVS(ctx, nil, "ns", "pod", "", hostIface, ifInfo, "sandbox", "", false, nil)).To(Succeed())
+		links.On("LinkDelete", link).Return(nil).Once()
+		pr := &PodRequest{CNIConf: &ovncnitypes.NetConf{}}
+		pr.deletePort(hostIface, "ns", "pod")
+		Expect(exec.CalledMatchesExpected()).To(BeTrue(), exec.ErrorDesc())
+		links.AssertExpectations(GinkgoT())
+	})
+
+	It("adds and cleans up ports via libovsdb while preserving a peer's matching iface-id", func(ctx SpecContext) {
+		ids := map[string]string{"iface-id": "ns_pod"}
+		peer := []libovsdbtest.TestData{
+			&vswitchd.OpenvSwitch{UUID: "ovs", Bridges: []string{"blue", "default"}, OtherConfig: map[string]string{"hw-offload": "true"}},
+			&vswitchd.Bridge{UUID: "default", Name: "br-int", Ports: []string{"peer-port"}},
+			&vswitchd.Port{UUID: "peer-port", Name: "veth-peer", Interfaces: []string{"peer-iface"}},
+			&vswitchd.Interface{UUID: "peer-iface", Name: "veth-peer", ExternalIDs: ids},
+		}
+		c, cleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
+			OVSData: append(peer,
+				&vswitchd.Bridge{UUID: "blue", Name: bridgeName, Ports: []string{"old-port"}},
+				&vswitchd.Port{UUID: "old-port", Name: "veth-old", Interfaces: []string{"old-iface"}},
+				&vswitchd.Interface{UUID: "old-iface", Name: "veth-old", ExternalIDs: ids}),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(cleanup.Cleanup)
+
+		// Fail the offload check after each successful add so ConfigureOVS must
+		// remove the newly attached port before retrying or returning an error.
+		var previousPort string
+		links.On("CountIngressFilters", link).Return(func(netlink.Link) (uint, error) {
+			Eventually(func(g Gomega) {
+				bridge, err := ovsops.GetPortBridge(c, hostIface)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(bridge.Name).To(Equal(bridgeName))
+				g.Expect(bridge.Ports).To(HaveLen(1))
+				g.Expect(bridge.Ports[0]).NotTo(Equal(previousPort), "retry must recreate the port")
+				previousPort = bridge.Ports[0]
+			}).Should(Succeed())
+			return 0, nil
+		}).Times(3)
+		err = ConfigureOVS(ctx, c, "ns", "pod", "", hostIface, ifInfo, "sandbox", "", false, nil)
+		Expect(err).To(MatchError("ingress filters for veth-new not found"))
+		Eventually(c).Should(libovsdbtest.HaveData(append(peer, &vswitchd.Bridge{UUID: "blue", Name: bridgeName})))
+		links.AssertExpectations(GinkgoT())
 	})
 })
 

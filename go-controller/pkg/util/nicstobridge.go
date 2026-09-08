@@ -345,7 +345,7 @@ func NicToBridge(ovsClient libovsdbclient.Client, iface string) (string, error) 
 
 // BridgeToNic moves the IP address and routes of internal port of the bridge to
 // underlying NIC interface and deletes the OVS bridge. Patch ports attached to
-// the bridge have their peers on br-int removed first.
+// the bridge have their peers on the configured integration bridge removed first.
 func BridgeToNic(ovsClient libovsdbclient.Client, bridge string) error {
 	// Internal port is named same as the bridge
 	bridgeLink, err := netLinkOps.LinkByName(bridge)
@@ -385,6 +385,7 @@ func BridgeToNic(ovsClient libovsdbclient.Client, bridge string) error {
 
 	// For every patch interface on the bridge, find its peer interface and
 	// delete the peer port from the integration bridge.
+	integrationBridge := GetOVSIntegrationBridgeName()
 	br, err := ovsops.GetBridge(ovsClient, bridge)
 	if err != nil {
 		klog.Errorf("Failed to look up OVS bridge %q: %v", bridge, err)
@@ -452,13 +453,13 @@ func BridgeToNic(ovsClient libovsdbclient.Client, bridge string) error {
 				}
 				continue
 			}
-			if peerBridge.Name != "br-int" {
-				klog.Warningf("Patch peer port %q is on bridge %q, not br-int", peer, peerBridge.Name)
+			if peerBridge.Name != integrationBridge {
+				klog.Warningf("Patch peer port %q is on bridge %q, not %s", peer, peerBridge.Name, integrationBridge)
 				continue
 			}
-			ops, err = ovsops.DeletePortWithInterfacesOps(ovsClient, ops, peerPort, "br-int")
+			ops, err = ovsops.DeletePortWithInterfacesOps(ovsClient, ops, peerPort, integrationBridge)
 			if err != nil {
-				klog.Warningf("Failed to build delete operations for patch port %q on br-int: %v", peer, err)
+				klog.Warningf("Failed to build delete operations for patch port %q on %s: %v", peer, integrationBridge, err)
 			}
 		}
 	}

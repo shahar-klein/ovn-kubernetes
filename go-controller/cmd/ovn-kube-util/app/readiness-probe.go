@@ -6,16 +6,24 @@ package app
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/urfave/cli/v2"
 
 	kexec "k8s.io/utils/exec"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
-type readinessFunc func(string) error
+type readinessConfig struct {
+	ovnRunDir string
+	ovsRunDir string
+}
+
+type readinessFunc func(string, readinessConfig) error
 
 var callbacks = map[string]readinessFunc{
 	"ovn-controller": ovnControllerReadiness,
@@ -26,57 +34,80 @@ var callbacks = map[string]readinessFunc{
 	"ovnkube-node":   ovnNodeReadiness,
 }
 
-func ovnControllerReadiness(target string) error {
-	// Check if ovn-controller is connected to OVN SB
-	output, _, err := util.RunOVSAppctlWithTimeout(5, "-t", target, "connection-status")
-	if err != nil {
-		return fmt.Errorf("failed getting connection status of %q: (%v)", target, err)
-	} else if output != "connected" {
-		return fmt.Errorf("%q is not connected to OVN SB database, status: (%s)", target, output)
-	}
-	result, _, err := util.RunOVSAppctlWithTimeout(5, "-t", target, "coverage/read-counter", "lflow_run")
-	if err != nil {
-		return fmt.Errorf("failed getting coverage/read-counter of %q: (%v)", target, err)
-	} else if result == "0" {
-		return fmt.Errorf("%q has not completed logical flows processing yet", target)
-	}
+var daemonPIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
 
-	// Ensure that the ovs-vswitchd and ovsdb-server processes that ovn-controller
-	// dependent on are running and you need to use ovs-appctl via the unix control path
-	ovsdbPid, err := os.ReadFile("/var/run/openvswitch/ovsdb-server.pid")
+func controlSocketForPID(runDir, daemon string) (string, error) {
+	pid, err := os.ReadFile(filepath.Join(runDir, daemon+".pid"))
 	if err != nil {
-		return fmt.Errorf("failed to get pid for ovsdb-server process: %v", err)
+		return "", fmt.Errorf("failed to get pid for %s process: %v", daemon, err)
 	}
-	ctlFile := fmt.Sprintf("/var/run/openvswitch/ovsdb-server.%s.ctl", strings.Trim(string(ovsdbPid), " \n"))
-	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ovsdb-server/list-dbs")
-	if err != nil {
-		return fmt.Errorf("failed retrieving list of databases from ovsdb-server: %v", err)
+	pidStr := strings.TrimSpace(string(pid))
+	if !daemonPIDPattern.MatchString(pidStr) {
+		return "", fmt.Errorf("invalid pid for %s: expected a positive decimal PID", daemon)
 	}
-
-	ovsPid, err := os.ReadFile("/var/run/openvswitch/ovs-vswitchd.pid")
-	if err != nil {
-		return fmt.Errorf("failed to get pid for ovs-vswitchd process: %v", err)
-	}
-	ctlFile = fmt.Sprintf("/var/run/openvswitch/ovs-vswitchd.%s.ctl", strings.Trim(string(ovsPid), " \n"))
-	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ofproto/list")
-	if err != nil {
-		return fmt.Errorf("failed to retrieve ofproto instances from ovs-vswitchd: %v", err)
-	}
-	return nil
+	return filepath.Join(runDir, fmt.Sprintf("%s.%s.ctl", daemon, pidStr)), nil
 }
 
-func ovnNBDBReadiness(target string) error {
+func controlSocket(runDir, socket string) string {
+	return filepath.Join(runDir, socket)
+}
+
+func databaseSocketURL(runDir, database string) string {
+	return fmt.Sprintf("unix:%s", filepath.Join(runDir, database))
+}
+
+func ovnControllerReadiness(target string, cfg readinessConfig) error {
+	controllerTarget := target
+	if cfg.ovnRunDir != "" {
+		var err error
+		controllerTarget, err = controlSocketForPID(cfg.ovnRunDir, "ovn-controller")
+		if err != nil {
+			return err
+		}
+	}
+	// Check if ovn-controller is connected to OVN SB
+	output, _, err := util.RunOVSAppctlWithTimeout(5, "-t", controllerTarget, "connection-status")
+	if err != nil {
+		return fmt.Errorf("failed getting connection status of %q: (%v)", controllerTarget, err)
+	} else if output != "connected" {
+		return fmt.Errorf("%q is not connected to OVN SB database, status: (%s)", controllerTarget, output)
+	}
+	result, _, err := util.RunOVSAppctlWithTimeout(5, "-t", controllerTarget, "coverage/read-counter", "lflow_run")
+	if err != nil {
+		return fmt.Errorf("failed getting coverage/read-counter of %q: (%v)", controllerTarget, err)
+	} else if result == "0" {
+		return fmt.Errorf("%q has not completed logical flows processing yet", controllerTarget)
+	}
+
+	// OVS may run outside the controller container's PID namespace, where
+	// ovs-appctl's daemon-name lookup cannot validate the host PID file locks.
+	// Preserve the controller probe's explicit host sockets by default; the
+	// standalone ovs-daemons probe retains its daemon-name defaults.
+	if cfg.ovsRunDir == "" {
+		cfg.ovsRunDir = config.OvsPaths.RunDir
+	}
+	return ovsDaemonsReadiness("", cfg)
+}
+
+func ovnNBDBReadiness(target string, cfg readinessConfig) error {
 	var err error
 	var output string
 
 	// 1. Check if the OVN NB process is running.
 	// 2. Check if OVN NB process is listening on the port that it is supposed to
-	_, _, err = util.RunOVNNBAppCtlWithTimeout(5, "ovsdb-server/list-dbs")
+	if cfg.ovnRunDir != "" {
+		_, _, err = util.RunOVNAppctlWithTimeout(5, "-t", controlSocket(cfg.ovnRunDir, "ovnnb_db.ctl"), "ovsdb-server/list-dbs")
+	} else {
+		_, _, err = util.RunOVNNBAppCtlWithTimeout(5, "ovsdb-server/list-dbs")
+	}
 	if err != nil {
 		return fmt.Errorf("failed connecting to %q: (%v)", target, err)
 	}
-	output, _, err = util.RunOVNNbctlWithTimeout(5, "--data=bare", "--no-heading", "--columns=target",
-		"find", "connection", "target!=_")
+	nbctlArgs := []string{"--data=bare", "--no-heading", "--columns=target", "find", "connection", "target!=_"}
+	if cfg.ovnRunDir != "" {
+		nbctlArgs = append([]string{fmt.Sprintf("--db=%s", databaseSocketURL(cfg.ovnRunDir, "ovnnb_db.sock"))}, nbctlArgs...)
+	}
+	output, _, err = util.RunOVNNbctlWithTimeout(5, nbctlArgs...)
 	if err != nil {
 		return fmt.Errorf("%s is not ready: (%v)", target, err)
 	}
@@ -88,18 +119,25 @@ func ovnNBDBReadiness(target string) error {
 	return fmt.Errorf("%s is not setup for passive connection: %v", target, output)
 }
 
-func ovnSBDBReadiness(target string) error {
+func ovnSBDBReadiness(target string, cfg readinessConfig) error {
 	var err error
 	var output string
 
 	// 1. Check if the OVN SB process is running.
 	// 2. Check if OVN SB process is listening on the port that it is supposed to
-	_, _, err = util.RunOVNSBAppCtl("--timeout=5", "ovsdb-server/list-dbs")
+	if cfg.ovnRunDir != "" {
+		_, _, err = util.RunOVNAppctlWithTimeout(5, "-t", controlSocket(cfg.ovnRunDir, "ovnsb_db.ctl"), "ovsdb-server/list-dbs")
+	} else {
+		_, _, err = util.RunOVNSBAppCtl("--timeout=5", "ovsdb-server/list-dbs")
+	}
 	if err != nil {
 		return fmt.Errorf("failed connecting to %q: (%v)", target, err)
 	}
-	output, _, err = util.RunOVNSbctlWithTimeout(5, "--data=bare", "--no-heading", "--columns=target",
-		"find", "connection", "target!=_")
+	sbctlArgs := []string{"--data=bare", "--no-heading", "--columns=target", "find", "connection", "target!=_"}
+	if cfg.ovnRunDir != "" {
+		sbctlArgs = append([]string{fmt.Sprintf("--db=%s", databaseSocketURL(cfg.ovnRunDir, "ovnsb_db.sock"))}, sbctlArgs...)
+	}
+	output, _, err = util.RunOVNSbctlWithTimeout(5, sbctlArgs...)
 	if err != nil {
 		return fmt.Errorf("%s is not ready: (%v)", target, err)
 	}
@@ -111,47 +149,81 @@ func ovnSBDBReadiness(target string) error {
 	return fmt.Errorf("%s is not setup for passive connection: %v", target, output)
 }
 
-func ovnNorthdReadiness(target string) error {
-	stdout, _, err := util.RunOVNAppctlWithTimeout(5, "-t", target, "status")
+func ovnNorthdReadiness(target string, cfg readinessConfig) error {
+	northdTarget := target
+	if cfg.ovnRunDir != "" {
+		var err error
+		northdTarget, err = controlSocketForPID(cfg.ovnRunDir, "ovn-northd")
+		if err != nil {
+			return err
+		}
+	}
+	stdout, _, err := util.RunOVNAppctlWithTimeout(5, "-t", northdTarget, "status")
 	if err != nil {
-		return fmt.Errorf("failed to get status from %s: (%v)", target, err)
+		return fmt.Errorf("failed to get status from %s: (%v)", northdTarget, err)
 	} else if strings.HasPrefix(stdout, "Status") {
 		output := strings.Split(stdout, ":")
 		status := strings.TrimSpace(output[1])
 		if status != "active" && status != "paused" && status != "standby" {
-			return fmt.Errorf("%s status is not active or passive or standby", target)
+			return fmt.Errorf("%s status is not active or passive or standby", northdTarget)
 		}
 	} else {
-		return fmt.Errorf("failed to get status from %s", target)
+		return fmt.Errorf("failed to get status from %s", northdTarget)
 	}
-	nbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(5, "-t", target, "nb-connection-status")
+	nbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(5, "-t", northdTarget, "nb-connection-status")
 	if err != nil {
-		return fmt.Errorf("failed to get nb-connection-status from %s: (%v)", target, err)
+		return fmt.Errorf("failed to get nb-connection-status from %s: (%v)", northdTarget, err)
 	} else if nbConnectionStatus != "connected" {
-		return fmt.Errorf("%s nb-connection-status is %s", target, nbConnectionStatus)
+		return fmt.Errorf("%s nb-connection-status is %s", northdTarget, nbConnectionStatus)
 	}
-	sbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(5, "-t", target, "sb-connection-status")
+	sbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(5, "-t", northdTarget, "sb-connection-status")
 	if err != nil {
-		return fmt.Errorf("failed to get sb-connection-status from %s: (%v)", target, err)
+		return fmt.Errorf("failed to get sb-connection-status from %s: (%v)", northdTarget, err)
 	} else if sbConnectionStatus != "connected" {
-		return fmt.Errorf("%s sb-connection-status is %s", target, sbConnectionStatus)
+		return fmt.Errorf("%s sb-connection-status is %s", northdTarget, sbConnectionStatus)
 	}
 	return nil
 }
 
-func ovsDaemonsReadiness(_ string) error {
-	_, _, err := util.RunOVSAppctlWithTimeout(5, "-t", "ovsdb-server", "ovsdb-server/list-dbs")
+func ovsAppctlTarget(cfg readinessConfig, daemon string) (string, error) {
+	if cfg.ovsRunDir == "" {
+		return daemon, nil
+	}
+	return controlSocketForPID(cfg.ovsRunDir, daemon)
+}
+
+func ovsDBServerReadiness(cfg readinessConfig) error {
+	target, err := ovsAppctlTarget(cfg, "ovsdb-server")
+	if err != nil {
+		return err
+	}
+	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", target, "ovsdb-server/list-dbs")
 	if err != nil {
 		return fmt.Errorf("failed retrieving list of databases from ovsdb-server: %v", err)
 	}
-	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", "ovs-vswitchd", "ofproto/list")
+	return nil
+}
+
+func ovsVSwitchdReadiness(cfg readinessConfig) error {
+	target, err := ovsAppctlTarget(cfg, "ovs-vswitchd")
+	if err != nil {
+		return err
+	}
+	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", target, "ofproto/list")
 	if err != nil {
 		return fmt.Errorf("failed to retrieve ofproto instances from ovs-vswitchd: %v", err)
 	}
 	return nil
 }
 
-func ovnNodeReadiness(_ string) error {
+func ovsDaemonsReadiness(_ string, cfg readinessConfig) error {
+	if err := ovsDBServerReadiness(cfg); err != nil {
+		return err
+	}
+	return ovsVSwitchdReadiness(cfg)
+}
+
+func ovnNodeReadiness(_ string, _ readinessConfig) error {
 	// Inside the pod we always use `/etc/cni/net.d` folder even if kubelet
 	// was started with a different conf directory
 	confFile := "/etc/cni/net.d/10-ovn-kubernetes.conf"
@@ -172,6 +244,14 @@ var ReadinessProbeCommand = cli.Command{
 			Aliases: []string{"t"},
 			Usage:   "target daemon to check for readiness",
 		},
+		&cli.StringFlag{
+			Name:  "ovn-run-dir",
+			Usage: "OVN daemon run directory that contains OVN pid and control socket files",
+		},
+		&cli.StringFlag{
+			Name:  "ovs-run-dir",
+			Usage: "OVS daemon run directory that contains OVS pid and control socket files",
+		},
 	},
 	Action: func(ctx *cli.Context) error {
 		target := ctx.String("target")
@@ -179,7 +259,10 @@ var ReadinessProbeCommand = cli.Command{
 			return err
 		}
 		if cbfunc, ok := callbacks[target]; ok {
-			return cbfunc(target)
+			return cbfunc(target, readinessConfig{
+				ovnRunDir: ctx.String("ovn-run-dir"),
+				ovsRunDir: ctx.String("ovs-run-dir"),
+			})
 		}
 		return fmt.Errorf("incorrect target specified")
 	},

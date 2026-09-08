@@ -597,7 +597,7 @@ func CleanupClusterNode(name string) error {
 	// succeeded — otherwise we leave bridges/flows behind without the
 	// external_ids that would let a retry re-attach them.
 	if err == nil && ovsClient != nil && (config.IsModeDPU() || config.IsModeFull()) {
-		if err := ovsops.RemoveOpenvSwitchExternalIDs(ovsClient, "ovn-bridge-mappings"); err != nil {
+		if err := ovsops.RemoveOpenvSwitchExternalIDs(ovsClient, util.OvnExternalIDKey("ovn-bridge-mappings")); err != nil {
 			klog.Errorf("Failed to delete ovn-bridge-mappings: %v", err)
 		}
 	}

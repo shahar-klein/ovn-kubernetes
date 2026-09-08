@@ -669,7 +669,7 @@ func (ncm *NodeControllerManager) checkForStaleOVSPodInterfaces() {
 		podUID := ovsIface.ExternalIDs["iface-id-ver"]
 		if _, ok := expectedPodUIDs[podUID]; !ok {
 			klog.Warningf("Found stale OVS Interface %s with iface-id-ver %s, deleting it", ovsIface.Name, podUID)
-			if err := ovsops.DeletePortWithInterfaces(ncm.ovsClient, "br-int", ovsIface.Name); err != nil {
+			if err := ovsops.DeletePortWithInterfaces(ncm.ovsClient, util.GetOVSIntegrationBridgeName(), ovsIface.Name); err != nil {
 				klog.Errorf("Failed to delete stale interface %s: %v", ovsIface.Name, err)
 			}
 		}

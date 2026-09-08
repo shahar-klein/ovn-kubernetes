@@ -359,13 +359,12 @@ var _ = Describe("Node", func() {
 			app.Flags = config.Flags
 		})
 
-		It("sets correct OVN external IDs", func() {
+		DescribeTable("sets correct OVN external IDs", func(chassis, bridge string, ofintval int) {
 			app.Action = func(ctx *cli.Context) error {
 				const (
 					nodeIP   string = "1.2.5.6"
 					nodeName string = "cannot.be.resolv.ed"
 					interval int    = 100000
-					ofintval int    = 0
 				)
 				node := corev1.Node{
 					ObjectMeta: metav1.ObjectMeta{
@@ -381,29 +380,33 @@ var _ = Describe("Node", func() {
 					},
 				}
 
+				suffix := ""
+				if chassis != "" {
+					suffix = "-" + chassis
+				}
+				setExternalIDsCmd := fmt.Sprintf("ovs-vsctl --timeout=15 set Open_vSwitch . "+
+					"external_ids:ovn-encap-type%[1]s=geneve "+
+					"external_ids:ovn-encap-ip%[1]s=%[2]s "+
+					"external_ids:ovn-remote-probe-interval%[1]s=%[3]d "+
+					"external_ids:ovn-bridge-remote-probe-interval=%[4]d "+
+					"external_ids:ovn-encap-tos%[1]s=none "+
+					"other_config:bundle-idle-timeout=%[4]d "+
+					"external_ids:ovn-is-interconn%[1]s=true "+
+					"external_ids:ovn-monitor-all%[1]s=true "+
+					"external_ids:ovn-enable-lflow-cache%[1]s=true "+
+					"external_ids:ovn-set-local-ip%[1]s=\"true\"",
+					suffix, nodeIP, interval, ofintval)
+				integrationBridge := "br-int"
+				if bridge != "" {
+					setExternalIDsCmd += fmt.Sprintf(" external_ids:ovn-bridge%s=%s", suffix, bridge)
+					integrationBridge = bridge
+				}
+				setExternalIDsCmd += fmt.Sprintf(" external_ids:hostname%s=\"%s\"", suffix, nodeName)
 				fexec := ovntest.NewFakeExec()
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: setExternalIDsCmd})
 				fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: fmt.Sprintf("ovs-vsctl --timeout=15 set Open_vSwitch . "+
-						"external_ids:ovn-encap-type=geneve "+
-						"external_ids:ovn-encap-ip=%s "+
-						"external_ids:ovn-remote-probe-interval=%d "+
-						"external_ids:ovn-bridge-remote-probe-interval=%d "+
-						"external_ids:ovn-encap-tos=none "+
-						"other_config:bundle-idle-timeout=%d "+
-						"external_ids:ovn-is-interconn=true "+
-						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
-						"external_ids:ovn-enable-lflow-cache=true "+
-						"external_ids:ovn-set-local-ip=\"true\" "+
-						"external_ids:hostname=\"%s\"",
-						nodeIP, interval, ofintval, ofintval, nodeName),
-				})
-				fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-vsctl --timeout=15 -- clear bridge br-int netflow" +
-						" -- " +
-						"clear bridge br-int sflow" +
-						" -- " +
-						"clear bridge br-int ipfix",
+					Cmd: fmt.Sprintf("ovs-vsctl --timeout=15 -- clear bridge %[1]s netflow"+
+						" -- clear bridge %[1]s sflow -- clear bridge %[1]s ipfix", integrationBridge),
 				})
 				fexec.AddFakeCmd(&ovntest.ExpectedCmd{
 					Cmd: "ovs-vsctl --timeout=15 remove Open_vSwitch . other_config max-revalidator",
@@ -428,9 +431,18 @@ var _ = Describe("Node", func() {
 				return nil
 			}
 
-			err := app.Run([]string{app.Name})
+			args := []string{app.Name, fmt.Sprintf("--openflow-probe=%d", ofintval)}
+			if chassis != "" {
+				args = append(args, "--ovn-chassis-name="+chassis, "--ovn-bridge-name="+bridge)
+			}
+			err := app.Run(args)
 			Expect(err).NotTo(HaveOccurred())
-		})
+		},
+			Entry("unnamed default probe", "", "", 0),
+			Entry("unnamed configured probe", "", "", 5),
+			Entry("named default probe", "blue", "br-blue", 0),
+			Entry("named configured probe", "blue", "br-blue", 7),
+		)
 		It("sets non-default OVN encap port", func() {
 			app.Action = func(ctx *cli.Context) error {
 				const (
@@ -504,7 +516,6 @@ var _ = Describe("Node", func() {
 						"other_config:bundle-idle-timeout=%d "+
 						"external_ids:ovn-is-interconn=true "+
 						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
 						"external_ids:ovn-enable-lflow-cache=false "+
 						"external_ids:ovn-set-local-ip=\"true\" "+
 						"external_ids:ovn-limit-lflow-cache=1000 "+
@@ -584,7 +595,6 @@ var _ = Describe("Node", func() {
 						"other_config:bundle-idle-timeout=%d "+
 						"external_ids:ovn-is-interconn=true "+
 						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
 						"external_ids:ovn-enable-lflow-cache=true "+
 						"external_ids:ovn-set-local-ip=\"true\" "+
 						"external_ids:hostname=\"%s\"",
@@ -669,7 +679,6 @@ var _ = Describe("Node", func() {
 						"other_config:bundle-idle-timeout=%d "+
 						"external_ids:ovn-is-interconn=true "+
 						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
 						"external_ids:ovn-enable-lflow-cache=true "+
 						"external_ids:ovn-set-local-ip=\"true\" "+
 						"external_ids:hostname=\"%s\"",
@@ -754,7 +763,6 @@ var _ = Describe("Node", func() {
 						"other_config:bundle-idle-timeout=%d "+
 						"external_ids:ovn-is-interconn=true "+
 						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
 						"external_ids:ovn-enable-lflow-cache=true "+
 						"external_ids:ovn-set-local-ip=\"true\" "+
 						"external_ids:hostname=\"%s\"",
@@ -842,7 +850,6 @@ var _ = Describe("Node", func() {
 						"other_config:bundle-idle-timeout=%d "+
 						"external_ids:ovn-is-interconn=true "+
 						"external_ids:ovn-monitor-all=true "+
-						"external_ids:ovn-ofctrl-wait-before-clear=0 "+
 						"external_ids:ovn-enable-lflow-cache=true "+
 						"external_ids:ovn-set-local-ip=\"true\" "+
 						"external_ids:hostname=\"%s\"",

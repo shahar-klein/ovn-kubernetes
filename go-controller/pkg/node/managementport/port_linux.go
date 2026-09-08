@@ -211,15 +211,16 @@ func (mp *managementPortOVS) create() error {
 	}
 
 	// Create a OVS internal interface.
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	legacyMgmtIntfName := util.GetLegacyK8sMgmtIntfName(mp.cfg.nodeName)
 	stdout, stderr, err := util.RunOVSVsctl(
-		"--", "--if-exists", "del-port", "br-int", legacyMgmtIntfName,
-		"--", "--may-exist", "add-port", "br-int", types.K8sMgmtIntfName,
+		"--", "--if-exists", "del-port", bridgeName, legacyMgmtIntfName,
+		"--", "--may-exist", "add-port", bridgeName, types.K8sMgmtIntfName,
 		"--", "set", "interface", types.K8sMgmtIntfName, fmt.Sprintf("mac=\"%s\"", mp.cfg.mpMAC.String()),
 		"type=internal", "mtu_request="+fmt.Sprintf("%d", config.Default.MTU),
 		"external-ids:iface-id="+types.K8sPrefix+mp.cfg.nodeName)
 	if err != nil {
-		return fmt.Errorf("failed to add port to br-int: stdout %q, stderr %q, error: %w", stdout, stderr, err)
+		return fmt.Errorf("failed to add port to %s: stdout %q, stderr %q, error: %w", bridgeName, stdout, stderr, err)
 	}
 
 	/* TBD-merge in old (mp *managementPort) Create() to update obsolete portMACaddress annotation, no longer needed

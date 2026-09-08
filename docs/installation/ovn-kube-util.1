@@ -15,6 +15,14 @@ Create ovs bridge for nic interfaces
 \fBbridges-to-nic <list-of-bridges>\fR
 Delete ovs bridge and move IP/routes to underlying NIC
 .PP
+\fBreadiness-probe --target <daemon> [--ovn-run-dir <dir>] [--ovs-run-dir <dir>]\fR
+Check readiness of an OVN or OVS daemon.  The optional run directory arguments
+select non-default locations for OVN and OVS pid and control socket files.
+Without these arguments, each target retains its existing behavior:
+the ovn-controller probe checks OVS through explicit control sockets in
+/var/run/openvswitch, while the ovs-daemons probe uses daemon-name lookup.
+The OVN and OVS directory overrides are independent.
+.PP
 \fBhelp\fR, \fBh\fR
 Shows a list of commands or help for one command.
 
