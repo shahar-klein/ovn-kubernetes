@@ -13,6 +13,7 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
+	"github.com/spf13/afero"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -349,7 +350,7 @@ var _ = Describe("Node IP Handler DPUHost event filtering", func() {
 })
 
 var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
-	const ovnAppctlExitRestart = "ovn-appctl --timeout=5 -t ovn-controller exit --restart"
+	const ovnAppctlExitRestart = "ovn-appctl -t /var/run/ovn/ovn-controller.1234.ctl --timeout=5 exit --restart"
 
 	var (
 		fexec      *ovntest.FakeExec
@@ -359,9 +360,13 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 
 	BeforeEach(func() {
 		Expect(config.PrepareTestConfig()).To(Succeed())
+		previousFS := util.AppFs
+		util.AppFs = afero.NewMemMapFs()
+		DeferCleanup(func() { util.AppFs = previousFS })
 		fexec = ovntest.NewFakeExec()
 		Expect(util.SetExec(fexec)).To(Succeed())
 		Expect(util.SetupMockOVSPidFile()).To(Succeed())
+		Expect(util.SetupMockOVNControllerPidFile()).To(Succeed())
 	})
 
 	AfterEach(func() {
@@ -442,6 +447,7 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 			"ovn-encap-ip": "10.1.1.20",
 			"system-id":    "node-a",
 		}))
+		Expect(fexec.CalledMatchesExpected()).To(BeTrue())
 	})
 })
 

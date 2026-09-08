@@ -115,7 +115,7 @@ func (nc *UserDefinedLocalnetNodeNetworkController) updateLocalnetOvnBridgeMappi
 		// ngn-localnet-bridge-mappings exernal_ids is in the form of "<network_prefix1>:<br1>,<network_prefix2>:<br2>...".
 		// It sets all the possible localnet networks and associated bridge names on this node.
 		stdout, stderr, err := util.RunOVSVsctl("--if-exists", "get", "Open_vSwitch", ".",
-			"external_ids:ngn-localnet-bridge-mappings")
+			"external_ids:"+util.OvnExternalIDKey("ngn-localnet-bridge-mappings"))
 		if err != nil {
 			klog.Warningf("Failed to get ngn-localnet-bridge-mappings from Open_vSwitch table stderr:%s (%v)", stderr, err)
 			return nil
@@ -169,10 +169,11 @@ func (nc *UserDefinedLocalnetNodeNetworkController) updateLocalnetOvnBridgeMappi
 	// that provides connectivity to that network. It is in the form of physnet1:br1,physnet2:br2.
 	// Note that there may be multiple ovs bridge mappings, be sure not to override
 	// the mappings for the other physical network
+	bridgeMappingsKey := util.OvnExternalIDKey("ovn-bridge-mappings")
 	stdout, stderr, err := util.RunOVSVsctl("--if-exists", "get", "Open_vSwitch", ".",
-		"external_ids:ovn-bridge-mappings")
+		"external_ids:"+bridgeMappingsKey)
 	if err != nil {
-		return fmt.Errorf("failed to get ovn-bridge-mappings stderr:%s (%v)", stderr, err)
+		return fmt.Errorf("failed to get %s stderr:%s (%v)", bridgeMappingsKey, stderr, err)
 	}
 
 	bridgeMap := map[string]string{}
@@ -198,13 +199,16 @@ func (nc *UserDefinedLocalnetNodeNetworkController) updateLocalnetOvnBridgeMappi
 	}
 
 	if len(bridgeMap) == 0 {
-		// ovs-vsctl rejects an empty map value, so the key has to be removed
-		// rather than set. Returning here without touching OVS would leave the
-		// deleted network's mapping in place and keep ovn-controller's localnet
-		// patch port alive.
-		if _, stderr, err = util.RunOVSVsctl("remove", "Open_vSwitch", ".", "external_ids",
-			"ovn-bridge-mappings"); err != nil {
-			return fmt.Errorf("failed to remove ovn-bridge-mappings, stderr:%s (%v)", stderr, err)
+		// OVN falls back to the unnamed instance's mappings when a named key
+		// is absent. Keep an explicitly empty string for named instances to
+		// suppress that fallback; the unnamed instance can remove its key.
+		clearArgs := []string{"remove", "Open_vSwitch", ".", "external_ids", bridgeMappingsKey}
+		if config.Default.OvnChassisName != "" {
+			clearArgs = []string{"set", "Open_vSwitch", ".",
+				fmt.Sprintf("external_ids:%s=\"\"", bridgeMappingsKey)}
+		}
+		if _, stderr, err = util.RunOVSVsctl(clearArgs...); err != nil {
+			return fmt.Errorf("failed to clear %s, stderr:%s (%v)", bridgeMappingsKey, stderr, err)
 		}
 		return nil
 	}
@@ -218,9 +222,9 @@ func (nc *UserDefinedLocalnetNodeNetworkController) updateLocalnetOvnBridgeMappi
 	}
 
 	_, stderr, err = util.RunOVSVsctl("set", "Open_vSwitch", ".",
-		fmt.Sprintf("external_ids:ovn-bridge-mappings=%s", mapString))
+		fmt.Sprintf("external_ids:%s=%s", bridgeMappingsKey, mapString))
 	if err != nil {
-		return fmt.Errorf("failed to set ovn-bridge-mappings %s, stderr:%s (%v)", mapString, stderr, err)
+		return fmt.Errorf("failed to set %s %s, stderr:%s (%v)", bridgeMappingsKey, mapString, stderr, err)
 	}
 	return nil
 }

@@ -85,6 +85,42 @@ func TestLocalnetRestartPreservesBridgeMapping(t *testing.T) {
 	}
 }
 
+func TestNamedLocalnetProvisioningMetadata(t *testing.T) {
+	for _, bridge := range []string{"", "br-dpf-blue"} {
+		t.Run("scoped bridge="+bridge, func(t *testing.T) {
+			nc, fexec := setupLocalnetLifecycleTest(t, types.NodeModeFull)
+			config.Default.OvnChassisName = "dpf-dpu0"
+			output := ""
+			if bridge != "" {
+				output = "blue:" + bridge
+			}
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{
+				Cmd:    "ovs-vsctl --timeout=15 --if-exists get Open_vSwitch . external_ids:ngn-localnet-bridge-mappings-dpf-dpu0",
+				Output: output,
+			})
+			if bridge != "" {
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-vsctl --timeout=15 br-exists " + bridge})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{
+					Cmd: "ovs-vsctl --timeout=15 --if-exists get Open_vSwitch . external_ids:ovn-bridge-mappings-dpf-dpu0",
+				})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{
+					Cmd: "ovs-vsctl --timeout=15 set Open_vSwitch . external_ids:ovn-bridge-mappings-dpf-dpu0=blue_br-localnet:" + bridge,
+				})
+			}
+			if err := nc.Start(context.Background()); err != nil {
+				t.Fatalf("start named localnet controller: %v", err)
+			}
+			t.Cleanup(nc.Stop)
+			if nc.bridgeName != bridge {
+				t.Errorf("selected bridge = %q, want %q", nc.bridgeName, bridge)
+			}
+			if !fexec.CalledMatchesExpected() {
+				t.Fatalf("unexpected OVS commands: %s", fexec.ErrorDesc())
+			}
+		})
+	}
+}
+
 func TestLocalnetCleanupBridgeMapping(t *testing.T) {
 	for _, mode := range []string{types.NodeModeFull, types.NodeModeDPU} {
 		t.Run(mode, func(t *testing.T) {
@@ -162,5 +198,56 @@ func TestLocalnetCleanupSkipsUnmanagedBridgeMapping(t *testing.T) {
 				t.Fatalf("unexpected OVS commands for unmanaged mapping: %s", fexec.ErrorDesc())
 			}
 		})
+	}
+}
+
+func TestNamedLocalnetCleanupPreservesPeerMappings(t *testing.T) {
+	for _, mode := range []string{types.NodeModeFull, types.NodeModeDPU} {
+		for _, tc := range []struct {
+			name      string
+			mappings  string
+			value     string
+			remaining string
+		}{
+			{
+				name:     "last mapping",
+				mappings: "blue_br-localnet:br-blue",
+				value:    `""`,
+			},
+			{
+				name:      "other mappings remain",
+				mappings:  "physnet:br-dpf-ex,blue_br-localnet:br-blue",
+				value:     "physnet:br-dpf-ex",
+				remaining: "physnet:br-dpf-ex",
+			},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				nc, fexec := setupLocalnetLifecycleTest(t, mode)
+				config.Default.OvnChassisName = "dpf-dpu0"
+				nc.bridgeName = "br-blue"
+				const readCmd = "ovs-vsctl --timeout=15 --if-exists get Open_vSwitch . external_ids:ovn-bridge-mappings-dpf-dpu0"
+				writeCmd := "ovs-vsctl --timeout=15 set Open_vSwitch . external_ids:ovn-bridge-mappings-dpf-dpu0=" + tc.value
+				// Strict expectations reject any read or mutation of the peer's
+				// global key, including on retry and repeated cleanup.
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: readCmd, Output: tc.mappings})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: writeCmd, Err: errors.New("OVS transaction failed")})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: readCmd, Output: tc.mappings})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: writeCmd})
+				fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: readCmd, Output: tc.remaining})
+
+				if err := nc.Cleanup(context.Background()); err == nil {
+					t.Fatal("expected failed OVS update to be returned")
+				}
+				if err := nc.Cleanup(context.Background()); err != nil {
+					t.Fatalf("cleanup retry failed: %v", err)
+				}
+				if err := nc.Cleanup(context.Background()); err != nil {
+					t.Fatalf("repeated cleanup failed: %v", err)
+				}
+				if !fexec.CalledMatchesExpected() {
+					t.Fatalf("unexpected OVS commands during named cleanup: %s", fexec.ErrorDesc())
+				}
+			})
+		}
 	}
 }

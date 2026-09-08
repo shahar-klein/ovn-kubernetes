@@ -1982,23 +1982,30 @@ udn-allowed-default-services= ns/svc, ns1/svc1
 	})
 
 	Describe("OvnDBConfig operations", func() {
-		It("configures ovn-controller to use the local southbound DB socket", func() {
-			fexec := ovntest.NewFakeExec()
-			expectedURL := "unix:/var/run/ovn/ovnsb_db.sock"
-			fexec.AddFakeCmdsNoOutputNoError([]string{
-				"ovs-vsctl --timeout=15 set Open_vSwitch . external_ids:ovn-remote=\"" + expectedURL + "\"",
-			})
+		DescribeTable("configures only this instance's southbound remote",
+			func(chassisName, runDir, expectedKey string) {
+				Default.OvnChassisName = chassisName
+				fexec := ovntest.NewFakeExec()
+				expectedURL := "unix:" + runDir + "ovnsb_db.sock"
+				command := "ovs-vsctl --timeout=15 set Open_vSwitch . external_ids:" + expectedKey + "=\"" + expectedURL + "\""
+				fexec.AddFakeCmdsNoOutputNoError([]string{command, command})
 
-			cli := &OvnDBConfig{RunDir: "/var/run/ovn/"}
-			a, err := buildOvnDBConfig(fexec, false, cli, &OvnDBConfig{RunDir: "/var/run/ovn/"})
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(a.northbound).To(gomega.BeFalse())
-			gomega.Expect(a.GetURL()).To(gomega.Equal(expectedURL))
+				cli := &OvnDBConfig{RunDir: runDir}
+				a, err := buildOvnDBConfig(fexec, false, cli, &OvnDBConfig{RunDir: runDir})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(a.northbound).To(gomega.BeFalse())
+				gomega.Expect(a.GetURL()).To(gomega.Equal(expectedURL))
 
-			err = a.SetOVNRemote()
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc)
-		})
+				// Reinitialization must also leave other instances' remote keys untouched.
+				for range 2 {
+					err = a.SetOVNRemote()
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				}
+				gomega.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc)
+			},
+			Entry("default instance", "", "/var/run/ovn/", "ovn-remote"),
+			Entry("named instance", "dpf-dpu0", "/var/run/ovn/dpf-dpu0/", "ovn-remote-dpf-dpu0"),
+		)
 
 		It("rejects configuring ovn-controller with the northbound DB", func() {
 			fexec := ovntest.NewFakeExec()

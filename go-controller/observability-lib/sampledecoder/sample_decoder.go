@@ -32,7 +32,6 @@ type Cookie struct {
 }
 
 const CookieSize = 8
-const bridgeName = "br-int"
 
 var SampleEndian = getEndian()
 
@@ -254,13 +253,17 @@ func (d *SampleDecoder) AddCollector(collectorID, groupID int, ownerName string)
 			"with the external_ids=%+v, local_group_id=%v", collectorID, collectors[0].ExternalIDs["owner"], getGroupID(collectors[0].LocalGroupID))
 	}
 
-	// find br-int UUID to attach collector
+	// Find the integration bridge UUID to attach the collector.
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	bridges := []*ovsdb.Bridge{}
 	err = d.ovsdbClient.WhereCache(func(item *ovsdb.Bridge) bool {
 		return item.Name == bridgeName
 	}).List(context.Background(), &bridges)
-	if err != nil || len(bridges) != 1 {
-		return fmt.Errorf("failed finding br-int: %w", err)
+	if err != nil {
+		return fmt.Errorf("failed finding integration bridge %s: %w", bridgeName, err)
+	}
+	if len(bridges) != 1 {
+		return fmt.Errorf("expected one integration bridge named %s, found %d", bridgeName, len(bridges))
 	}
 
 	ops, err := d.ovsdbClient.Create(&ovsdb.FlowSampleCollectorSet{

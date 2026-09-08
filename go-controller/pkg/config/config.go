@@ -130,6 +130,9 @@ var (
 		RawUDNAllowedDefaultServices:  "default/kubernetes,kube-system/kube-dns",
 		Transport:                     "",
 		KataDanConfDir:                "", // disable by default
+		OvnBridgeName:                 "",
+		OvnChassisName:                "",
+		CTZoneRange:                   "",
 	}
 
 	// Logging holds logging-related parsed config file parameters and command-line overrides
@@ -357,11 +360,12 @@ type DefaultConfig struct {
 	// ovn-controller waits before it will send a connection health probe.
 	InactivityProbe int `gcfg:"inactivity-probe"`
 	// Maximum number of seconds of idle time on the OpenFlow connection
-	// that ovn-controller will wait before it sends a connection health probe
+	// that ovn-controller will wait before it sends a connection health probe.
+	// Shared by all OVN instances on the same OVS database; another instance
+	// can overwrite this value.
 	OpenFlowProbe int `gcfg:"openflow-probe"`
-	// Maximum number of milliseconds that ovn-controller waits before clearing existing flows
-	// during start up, to make sure the initial flow compute is complete and avoid data plane
-	// interruptions.
+	// Deprecated: retained for configuration compatibility; unused with the
+	// minimum OVN version of 26.03.
 	OfctrlWaitBeforeClear int `gcfg:"ofctrl-wait-before-clear"`
 	// The  boolean  flag  indicates  if  ovn-controller  should monitor all data in SB DB
 	// instead of conditionally monitoring the data relevant to this node only.
@@ -423,6 +427,14 @@ type DefaultConfig struct {
 
 	// Base directory of DAN(Directly Attachable Network) config for Kata Container.
 	KataDanConfDir string `gcfg:"kata-dan-conf-dir"`
+
+	// OvnChassisName is the local chassis name used for chassis-scoped OVN
+	// external IDs and the ovn-controller system ID.
+	OvnChassisName string `gcfg:"ovn-chassis-name"`
+	// OvnBridgeName is the integration bridge for this OVN instance, required with OvnChassisName.
+	OvnBridgeName string `gcfg:"ovn-bridge-name"`
+	// CTZoneRange is the optional decimal min-max conntrack-zone range (1-65535) for this chassis.
+	CTZoneRange string `gcfg:"ct-zone-range"`
 
 	// ClusterDefaultNADName is the namespace/name of the default cluster network
 	// NAD. When empty, it resolves to OVNConfigNamespace/default.
@@ -1228,15 +1240,14 @@ var CommonFlags = []cli.Flag{
 	&cli.IntFlag{
 		Name: "openflow-probe",
 		Usage: "Maximum number of seconds of idle time on the openflow " +
-			"connection for ovn-controller before it sends a inactivity probe",
+			"connection for ovn-controller before it sends an inactivity probe. " +
+			"Shared by all OVN instances on the same OVS database; another instance can overwrite this value.",
 		Destination: &cliConfig.Default.OpenFlowProbe,
 		Value:       Default.OpenFlowProbe,
 	},
 	&cli.IntFlag{
-		Name: "ofctrl-wait-before-clear",
-		Usage: "Maximum number of milliseconds that ovn-controller waits before " +
-			"clearing existing flows during start up, to make sure the initial flow " +
-			"compute is complete and avoid data plane interruptions.",
+		Name:        "ofctrl-wait-before-clear",
+		Usage:       "Deprecated: ignored with the minimum OVN version of 26.03.",
 		Destination: &cliConfig.Default.OfctrlWaitBeforeClear,
 		Value:       Default.OfctrlWaitBeforeClear,
 	},
@@ -1406,6 +1417,24 @@ var CommonFlags = []cli.Flag{
 		Usage:       "Base directory of DAN(Directly Attachable Network) config for Kata Container",
 		Destination: &cliConfig.Default.KataDanConfDir,
 		Value:       Default.KataDanConfDir,
+	},
+	&cli.StringFlag{
+		Name:        "ovn-chassis-name",
+		Usage:       "OVN chassis name used for chassis-scoped OVS external IDs",
+		Destination: &cliConfig.Default.OvnChassisName,
+		Value:       Default.OvnChassisName,
+	},
+	&cli.StringFlag{
+		Name:        "ovn-bridge-name",
+		Usage:       "OVN integration bridge name (at most 15 ASCII letters, digits, _, ., or -; excluding . and ..); required with ovn-chassis-name",
+		Destination: &cliConfig.Default.OvnBridgeName,
+		Value:       Default.OvnBridgeName,
+	},
+	&cli.StringFlag{
+		Name:        "ct-zone-range",
+		Usage:       "OVN controller conntrack-zone range as decimal min-max (1 <= min <= max <= 65535); allowed without ovn-chassis-name",
+		Destination: &cliConfig.Default.CTZoneRange,
+		Value:       Default.CTZoneRange,
 	},
 }
 
@@ -3146,6 +3175,10 @@ func buildDefaultConfig(cli, file *config) error {
 		return fmt.Errorf("cluster subnet is required")
 	}
 
+	if err := validateOVNInstanceConfig(Default); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -3662,13 +3695,22 @@ func (a *OvnDBConfig) GetURL() string {
 	return fmt.Sprintf("unix:%s", filepath.Join(a.RunDir, fmt.Sprintf("ovn%s_db.sock", direction)))
 }
 
+// OvnExternalIDKey returns an OVS external_ids key scoped to the configured
+// chassis, while preserving the legacy key for the default instance.
+func OvnExternalIDKey(key string) string {
+	if Default.OvnChassisName == "" {
+		return key
+	}
+	return key + "-" + Default.OvnChassisName
+}
+
 // SetOVNRemote tells ovn-controller where to find the local SB database via
-// the "ovn-remote" external ID.
+// the instance-scoped OVS external ID.
 func (a *OvnDBConfig) SetOVNRemote() error {
 	if a.northbound {
 		return fmt.Errorf("cannot configure ovn-controller with the northbound database")
 	}
-	return setOVSExternalID(a.exec, "ovn-remote", "\""+a.GetURL()+"\"")
+	return setOVSExternalID(a.exec, OvnExternalIDKey("ovn-remote"), "\""+a.GetURL()+"\"")
 }
 
 // ovnKubeNodeModeSupported validates the provided mode is supported by ovnkube node

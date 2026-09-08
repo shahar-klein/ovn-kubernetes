@@ -640,7 +640,7 @@ func checkBridgeMapping(ovsClient client.Client, topology string, networkName st
 		return fmt.Errorf("failed getting openvswitch: %w", err)
 	}
 
-	ovnBridgeMappings := openvSwitch.ExternalIDs["ovn-bridge-mappings"]
+	ovnBridgeMappings := openvSwitch.ExternalIDs[util.OvnExternalIDKey("ovn-bridge-mappings")]
 
 	// NVIDIA: first try the network name directly; if that fails, try with br-localnet suffix
 	// to retain original downstream behavior.

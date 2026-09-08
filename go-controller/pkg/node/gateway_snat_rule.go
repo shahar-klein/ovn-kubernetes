@@ -12,8 +12,11 @@ import (
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
+	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops/ovs"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -25,7 +28,7 @@ func (nc *DefaultNodeNetworkController) pollCustomGatewaySnatRules(nodeAnnotator
 	for {
 		select {
 		case <-timer.C:
-			snatRulesString, err := getCustomGwSnatRules()
+			snatRulesString, err := getCustomGwSnatRules(nc.ovsClient)
 			if err != nil {
 				klog.Errorf("Failed to look up %s: %v", extIDCustomGatewaySnatRules, err)
 				continue
@@ -66,10 +69,16 @@ func (nc *DefaultNodeNetworkController) updateL3GatewayConfig(nodeAnnotator kube
 	return nodeAnnotator.Run()
 }
 
-func getCustomGwSnatRules() (string, error) {
-	gwSnatRules, stderr, err := util.RunOVSVsctl("--if-exists", "get", "Open_vSwitch", ".", fmt.Sprintf("external_ids:%s", extIDCustomGatewaySnatRules))
+func getCustomGwSnatRules(ovsClient libovsdbclient.Client) (string, error) {
+	ovs, err := ovsops.GetOpenvSwitch(ovsClient)
 	if err != nil {
-		return "", fmt.Errorf("stderr: %q, error: %v", stderr, err)
+		return "", fmt.Errorf("failed to get OVS gateway SNAT metadata: %w", err)
+	}
+	gwSnatRules, configured := ovs.ExternalIDs[util.OvnExternalIDKey(extIDCustomGatewaySnatRules)]
+	if !configured && config.Default.OvnChassisName != "" {
+		// Missing named metadata must not erase explicit configuration. An
+		// explicitly empty scoped value still clears dynamically managed rules.
+		return config.Gateway.CustomSnatRules, nil
 	}
 	return gwSnatRules, nil
 }

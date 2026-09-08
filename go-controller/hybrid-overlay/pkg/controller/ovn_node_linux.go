@@ -567,8 +567,8 @@ func (n *NodeController) EnsureHybridOverlayBridge(node *corev1.Node) error {
 		rampInt string = "int"
 		rampExt string = "ext"
 	)
-	// Create the connection between OVN's br-int and our hybrid overlay bridge br-ext
-	_, stderr, err = util.RunOVSVsctl("--may-exist", "add-port", "br-int", rampInt,
+	// Create the connection between OVN's integration bridge and our hybrid overlay bridge br-ext.
+	_, stderr, err = util.RunOVSVsctl("--may-exist", "add-port", util.GetOVSIntegrationBridgeName(), rampInt,
 		"--", "--may-exist", "add-port", extBridgeName, rampExt,
 		"--", "set", "Interface", rampInt, "type=patch", "options:peer="+rampExt, "external-ids:iface-id="+portName,
 		"--", "set", "Interface", rampExt, "type=patch", "options:peer="+rampInt)

@@ -1937,7 +1937,7 @@ func cleanupSharedGateway(ctx context.Context, ovsClient libovsdbclient.Client) 
 			}
 			return fmt.Errorf("failed to get Open_vSwitch row: %w", err)
 		}
-		mappings := ovs.ExternalIDs["ovn-bridge-mappings"]
+		mappings := ovs.ExternalIDs[util.OvnExternalIDKey("ovn-bridge-mappings")]
 		if mappings == "" {
 			return nil
 		}

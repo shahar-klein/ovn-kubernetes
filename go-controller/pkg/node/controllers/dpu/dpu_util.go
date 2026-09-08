@@ -207,7 +207,7 @@ func (c *Controller) handleAddOrUpdateDPUPod(ctx context.Context, podKey string,
 		desired, exists := desiredNADs[nadKey]
 		if !exists || dpuConnectionStateChanged(state, desired.state) {
 			klog.Infof("Deleting stale VF representor %s for pod %s NAD %s", state.vfRepName, podKey, nadKey)
-			valid, err := validateRepPort(state.vfRepName, state.sandboxId, nadKey)
+			valid, err := c.validateRepPort(state.vfRepName, state.sandboxId, nadKey)
 			if err != nil {
 				return fmt.Errorf("failed to validate representor %s for pod %s NAD %s: %w", state.vfRepName, podKey, nadKey, err)
 			}
@@ -258,7 +258,7 @@ func (c *Controller) handleAddOrUpdateDPUPod(ctx context.Context, podKey string,
 
 	if len(validPortsToDelete) > 0 {
 		c.setRepPortInterfacesDown(validPortsToDelete)
-		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, "br-int", validPortsToDelete...); err != nil {
+		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, util.GetOVSIntegrationBridgeName(), validPortsToDelete...); err != nil {
 			return fmt.Errorf("failed to delete stale representor ports %v for pod %s: %w", validPortsToDelete, podKey, err)
 		}
 	}
@@ -379,7 +379,7 @@ func (c *Controller) handleDeleteDPUPod(ctx context.Context, podKey string, pod 
 	var portsToDelete []string
 	for nadKey, state := range ps.nadStates {
 		klog.Infof("Deleting VF representor %s for pod %s NAD %s", state.vfRepName, podKey, nadKey)
-		valid, err := validateRepPort(state.vfRepName, state.sandboxId, nadKey)
+		valid, err := c.validateRepPort(state.vfRepName, state.sandboxId, nadKey)
 		if err != nil {
 			return fmt.Errorf("failed to validate representor %s for pod %s NAD %s: %w", state.vfRepName, podKey, nadKey, err)
 		}
@@ -397,11 +397,12 @@ func (c *Controller) handleDeleteDPUPod(ctx context.Context, podKey string, pod 
 	}
 
 	if len(portsToDelete) > 0 {
+		bridgeName := util.GetOVSIntegrationBridgeName()
 		c.setRepPortInterfacesDown(portsToDelete)
-		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, "br-int", portsToDelete...); err != nil {
+		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, bridgeName, portsToDelete...); err != nil {
 			return fmt.Errorf("failed to delete representor ports %v for pod %s: %w", portsToDelete, podKey, err)
 		}
-		klog.Infof("Deleted %d representor ports from br-int for pod %s", len(portsToDelete), podKey)
+		klog.Infof("Deleted %d representor ports from %s for pod %s", len(portsToDelete), bridgeName, podKey)
 	}
 
 	c.podStates.Delete(podKey)
@@ -437,7 +438,7 @@ func (c *Controller) addRepPort(ctx context.Context, pod *corev1.Pod, state *dpu
 		}
 		return err
 	}
-	klog.Infof("Port %s added to bridge br-int", state.vfRepName)
+	klog.Infof("Port %s added to bridge %s", state.vfRepName, util.GetOVSIntegrationBridgeName())
 
 	// set the Pod interface's MAC address on the corresponding VF representor
 	if err = util.GetSriovnetOps().SetRepresentorPeerMacAddress(state.vfRepName, ifInfo.MAC); err != nil {
@@ -471,23 +472,24 @@ func (c *Controller) addRepPort(ctx context.Context, pod *corev1.Pod, state *dpu
 	return nil
 }
 
-// delRepPort validates and deletes a single representor port from br-int.
+// delRepPort validates and deletes a single representor port from the integration bridge.
 // TODO(adrianc): handle: clearPodBandwidth(pr.SandboxID), pr.deletePodConntrack()
 func (c *Controller) delRepPort(pod *corev1.Pod, state *dpuConnectionState, nadKey string) error {
 	podDesc := fmt.Sprintf("pod %s/%s for NAD %s", pod.Namespace, pod.Name, nadKey)
 	klog.Infof("Deleting VF representor %s for %s", state.vfRepName, podDesc)
-	valid, err := validateRepPort(state.vfRepName, state.sandboxId, nadKey)
+	valid, err := c.validateRepPort(state.vfRepName, state.sandboxId, nadKey)
 	if err != nil {
 		return err
 	}
 	if !valid {
 		return nil
 	}
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	c.setRepPortInterfacesDown([]string{state.vfRepName})
-	if err = libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, "br-int", state.vfRepName); err != nil {
-		return fmt.Errorf("failed to delete representor port %s from br-int for %s: %w", state.vfRepName, podDesc, err)
+	if err = libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, bridgeName, state.vfRepName); err != nil {
+		return fmt.Errorf("failed to delete representor port %s from %s for %s: %w", state.vfRepName, bridgeName, podDesc, err)
 	}
-	klog.Infof("Port %s deleted from bridge br-int", state.vfRepName)
+	klog.Infof("Port %s deleted from bridge %s", state.vfRepName, bridgeName)
 	return nil
 }
 
@@ -495,7 +497,7 @@ func (c *Controller) delRepPort(pod *corev1.Pod, state *dpuConnectionState, nadK
 // key. Returns (true, nil) if valid; (false, nil) if the port doesn't exist or
 // belongs to a different pod/NAD, which no retry can fix and is logged as an
 // error; (false, err) only on transient OVS lookup failures.
-func validateRepPort(vfRepName, sandboxId, nadKey string) (bool, error) {
+func (c *Controller) validateRepPort(vfRepName, sandboxId, nadKey string) (bool, error) {
 	ifExists, sandbox, expectedNADKey, err := util.GetOVSPortPodInfo(vfRepName)
 	if err != nil {
 		return false, err
@@ -514,7 +516,16 @@ func validateRepPort(vfRepName, sandboxId, nadKey string) (bool, error) {
 			vfRepName, expectedNADKey, nadKey)
 		return false, nil
 	}
-	return true, nil
+	// A peer can reuse the same sandbox and NAD on a different bridge.
+	// Check ownership before changing any Linux link state.
+	bridge, err := libovsdbops.GetPortBridge(c.ovsClient, vfRepName)
+	if errors.Is(err, libovsdbclient.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return bridge.Name == util.GetOVSIntegrationBridgeName(), nil
 }
 
 // setRepPortInterfacesDown sets the link down for each representor interface.

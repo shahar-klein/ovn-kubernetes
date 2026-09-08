@@ -528,23 +528,25 @@ func parsePfEncapIPMapping(mapping, deviceID string) (string, error) {
 	return encapIpMapping[uplinkRepName], nil
 }
 
-// getBrIntDatapathType returns the datapath type of br-int. Uses libovsdb when
+// getBrIntDatapathType returns the datapath type of the integration bridge. Uses libovsdb when
 // an OVS client is available, otherwise falls back to ovs-vsctl.
 func getBrIntDatapathType(ovsClient client.Client) (string, error) {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	if ovsClient != nil {
-		br, err := ovsops.GetBridge(ovsClient, "br-int")
+		br, err := ovsops.GetBridge(ovsClient, bridgeName)
 		if err != nil {
-			return "", fmt.Errorf("failed to get bridge br-int: %v", err)
+			return "", fmt.Errorf("failed to get bridge %s: %v", bridgeName, err)
 		}
 		return br.DatapathType, nil
 	}
-	return getDatapathType("br-int")
+	return getDatapathType(bridgeName)
 }
 
-// deleteStalePodPorts removes any existing OVS ports on br-int whose
+// deleteStalePodPorts removes any existing OVS ports on the integration bridge whose
 // Interface external_ids[iface-id] == ifaceID, except hostIfaceName itself
 // (which may be a legitimate re-add by a restarted ovnkube-node).
 func deleteStalePodPorts(ovsClient client.Client, ifaceID, hostIfaceName string) error {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	if ovsClient != nil {
 		stale, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(i *vswitchd.Interface) bool {
 			return i.ExternalIDs["iface-id"] == ifaceID
@@ -556,9 +558,9 @@ func deleteStalePodPorts(ovsClient client.Client, ifaceID, hostIfaceName string)
 			if s.Name == hostIfaceName {
 				continue
 			}
-			if err := ovsops.DeletePortWithInterfaces(ovsClient, "br-int", s.Name); err != nil {
-				klog.Warningf("Failed to delete stale OVS port %q with iface-id %q from br-int: %v",
-					s.Name, ifaceID, err)
+			if err := ovsops.DeletePortWithInterfaces(ovsClient, bridgeName, s.Name); err != nil {
+				klog.Warningf("Failed to delete stale OVS port %q with iface-id %q from %s: %v",
+					s.Name, ifaceID, bridgeName, err)
 			}
 		}
 		return nil
@@ -568,9 +570,9 @@ func deleteStalePodPorts(ovsClient client.Client, ifaceID, hostIfaceName string)
 		if name == hostIfaceName {
 			continue
 		}
-		if out, err := ovsExec("--with-iface", "del-port", "br-int", name); err != nil {
-			klog.Warningf("Failed to delete stale OVS port %q with iface-id %q from br-int: %v\n %q",
-				name, ifaceID, err, out)
+		if out, err := ovsExec("--with-iface", "del-port", bridgeName, name); err != nil {
+			klog.Warningf("Failed to delete stale OVS port %q with iface-id %q from %s: %v\n %q",
+				name, ifaceID, bridgeName, err, out)
 		}
 	}
 	return nil
@@ -607,13 +609,14 @@ func getExistingIfaceMeta(ovsClient client.Client, name string) (string, string,
 }
 
 // addOrUpdatePodPort creates or updates the OVS port and its single backing
-// Interface on br-int for the given pod iface. extIDs becomes the Interface
+// Interface on the integration bridge for the given pod iface. extIDs becomes the Interface
 // external_ids without removing keys owned by other components. On the default
 // network, stripDefaultNetIDs=true explicitly removes NetworkExternalID and
 // NADExternalID left by a previous owner. If useDPDK is true the Interface
 // type is set to dpdk with mtu_request=mtu.
 func addOrUpdatePodPort(ovsClient client.Client, hostIfaceName string,
 	extIDs map[string]string, useDPDK bool, mtu int, stripDefaultNetIDs bool) error {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	if ovsClient != nil {
 		iface := &vswitchd.Interface{ExternalIDs: extIDs}
 		if useDPDK {
@@ -622,7 +625,7 @@ func addOrUpdatePodPort(ovsClient client.Client, hostIfaceName string,
 			iface.MTURequest = &m
 		}
 		port := &vswitchd.Port{OtherConfig: map[string]string{"transient": "true"}}
-		ops, err := ovsops.CreateOrUpdatePodPortOps(ovsClient, nil, "br-int", hostIfaceName, port, iface)
+		ops, err := ovsops.CreateOrUpdatePodPortOps(ovsClient, nil, bridgeName, hostIfaceName, port, iface)
 		if err != nil {
 			return fmt.Errorf("failed to build operations for plugging pod interface: %v", err)
 		}
@@ -638,7 +641,7 @@ func addOrUpdatePodPort(ovsClient client.Client, hostIfaceName string,
 		return nil
 	}
 	args := []string{
-		"--may-exist", "add-port", "br-int", hostIfaceName, "other_config:transient=true",
+		"--may-exist", "add-port", bridgeName, hostIfaceName, "other_config:transient=true",
 		"--", "set", "interface", hostIfaceName,
 	}
 	// Walk extIDs in the canonical ovs-vsctl arg order that this CNI has
@@ -824,14 +827,15 @@ func ConfigureOVS(ctx context.Context, ovsClient client.Client, namespace, podNa
 		return fmt.Errorf("failed to find interface %s: %v", hostIfaceName, err)
 	}
 	err = retry.OnError(backoff, func(e error) bool {
-		klog.Errorf("Failed to add port %s to br-int: %v", hostIfaceName, e)
+		bridgeName := util.GetOVSIntegrationBridgeName()
+		klog.Errorf("Failed to add port %s to %s: %v", hostIfaceName, bridgeName, e)
 		if ovsClient != nil {
-			if delErr := ovsops.DeletePortWithInterfaces(ovsClient, "br-int", hostIfaceName); delErr != nil {
+			if delErr := ovsops.DeletePortWithInterfaces(ovsClient, bridgeName, hostIfaceName); delErr != nil {
 				klog.Errorf("Fail to delete pod interface %s, error: %v", hostIfaceName, delErr)
 				// couldn't clean up port, stop retrying
 				return false
 			}
-		} else if out, delErr := ovsExec("--if-exists", "del-port", "br-int", hostIfaceName); delErr != nil {
+		} else if out, delErr := ovsExec("--if-exists", "del-port", bridgeName, hostIfaceName); delErr != nil {
 			klog.Errorf("Fail to delete pod interface %s, stdout: %s, error: %v", hostIfaceName, out, delErr)
 			// couldn't clean up port, stop retrying
 			return false
@@ -1443,7 +1447,7 @@ func (pr *PodRequest) deletePort(ifaceName, podNamespace, podName string) {
 		}
 	}
 
-	out, err := ovsExec("del-port", "br-int", ifaceName)
+	out, err := ovsExec("del-port", util.GetOVSIntegrationBridgeName(), ifaceName)
 	if err != nil && !strings.Contains(err.Error(), "no port named") {
 		// DEL should be idempotent; don't return an error just log it
 		klog.Warningf("Failed to delete pod %q OVS port %s: %v\n  %q", podDesc, ifaceName, err, string(out))

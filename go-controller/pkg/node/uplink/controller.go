@@ -51,10 +51,9 @@ import (
 )
 
 const (
-	fieldManager         = "ovnkube-node-uplink-controller"
-	dpuFieldManager      = "ovnkube-node-uplink-controller-dpu"
-	dpuHostFieldManager  = "ovnkube-node-uplink-controller-dpu-host"
-	ovsIntegrationBridge = "br-int"
+	fieldManager        = "ovnkube-node-uplink-controller"
+	dpuFieldManager     = "ovnkube-node-uplink-controller-dpu"
+	dpuHostFieldManager = "ovnkube-node-uplink-controller-dpu-host"
 
 	// missingDefaultGatewayRepollInterval paces the rediscovery of an
 	// UplinkState whose host interface is missing a default gateway route
@@ -616,7 +615,7 @@ func (c *Controller) validateBridgeUplink(
 	defaultGatewayBridgeName string,
 	rejectHostInterfaceAsUplink bool,
 ) error {
-	if bridgeName == ovsIntegrationBridge {
+	if bridgeName == util.GetOVSIntegrationBridgeName() {
 		return newDiscoveryError(
 			uplinkv1alpha1.UplinkStateReasonBridgeInvalid,
 			fmt.Errorf("OVN integration bridge %s cannot be used as an Uplink bridge",
@@ -1456,7 +1455,7 @@ func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nod
 	})
 	var lookupErrors []error
 	for _, bridge := range bridges {
-		if bridge.Name == ovsIntegrationBridge {
+		if bridge.Name == util.GetOVSIntegrationBridgeName() {
 			continue
 		}
 		rep, err := util.GetDPUOps().FindHostRepresentorByPeerMAC(r.ovsClient, bridge, hostMAC, nodeName)

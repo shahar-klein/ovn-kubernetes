@@ -588,6 +588,27 @@ func FindInterfacesWithPredicate(ovsClient libovsdbclient.Client, p ovsInterface
 	return searchedInterfaces, err
 }
 
+// FindInterfacesOnBridge returns matching interfaces reached through the bridge's ports.
+func FindInterfacesOnBridge(ovsClient libovsdbclient.Client, bridgeName string, predicate ovsInterfacePredicate) ([]*vswitchd.Interface, error) {
+	bridge, err := GetBridge(ovsClient, bridgeName)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
+	defer cancel()
+	var ports []*vswitchd.Port
+	if err := ovsClient.WhereCacheByUUIDs(func(*vswitchd.Port) bool { return true }, bridge.Ports...).List(ctx, &ports); err != nil {
+		return nil, err
+	}
+	var interfaceIDs []string
+	for _, port := range ports {
+		interfaceIDs = append(interfaceIDs, port.Interfaces...)
+	}
+	var interfaces []*vswitchd.Interface
+	err = ovsClient.WhereCacheByUUIDs(predicate, interfaceIDs...).List(ctx, &interfaces)
+	return interfaces, err
+}
+
 // GetOVSPort looks up an OVS port by name. Returns ErrNotFound if no port with
 // that name exists. This is the libovsdb equivalent of
 // `ovs-vsctl find Port name=<name>`.

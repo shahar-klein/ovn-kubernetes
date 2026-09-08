@@ -838,6 +838,7 @@ func bridgedGatewayNodeSetup(ovsClient libovsdbclient.Client, nodeName, bridgeNa
 	// that provides connectivity to that network. It is in the form of physnet1:br1,physnet2:br2.
 	// Note that there may be multiple ovs bridge mappings, be sure not to override
 	// the mappings for the other physical network
+	bridgeMappingsKey := util.OvnExternalIDKey("ovn-bridge-mappings")
 	existing := ""
 	if ovs, err := ovsops.GetOpenvSwitch(ovsClient); err != nil {
 		if !errors.Is(err, libovsdbclient.ErrNotFound) {
@@ -845,7 +846,7 @@ func bridgedGatewayNodeSetup(ovsClient libovsdbclient.Client, nodeName, bridgeNa
 		}
 		// no row yet => no existing mappings
 	} else {
-		existing = ovs.ExternalIDs["ovn-bridge-mappings"]
+		existing = ovs.ExternalIDs[bridgeMappingsKey]
 	}
 
 	physNetBridgeMapping := physicalNetworkName + ":" + bridgeName
@@ -868,7 +869,7 @@ func bridgedGatewayNodeSetup(ovsClient libovsdbclient.Client, nodeName, bridgeNa
 		mapString += physNetBridgeMapping
 
 		if err := ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{
-			"ovn-bridge-mappings": mapString,
+			bridgeMappingsKey: mapString,
 		}); err != nil {
 			return "", fmt.Errorf("failed to set ovn-bridge-mappings for ovs bridge %s: %w", bridgeName, err)
 		}

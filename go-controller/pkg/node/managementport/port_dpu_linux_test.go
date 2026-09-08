@@ -209,10 +209,10 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			Entry("discovery returns the native name", "enp3s0f0v0"),
 		)
 
-		It("Restores the discovered legacy representor from its alias without an OVS row", func() {
-			const bridgeName = "br-int"
+		DescribeTable("Restores the discovered legacy representor from its alias without an OVS row", func(bridgeName string) {
 			config.OvnKubeNode.Mode = types.NodeModeDPU
 			config.Default.MTU = 1400
+			config.Default.OvnBridgeName = bridgeName
 			cfg := &managementPortConfig{nodeName: "k8s-worker0"}
 			const repName = "enp3s0f0v0"
 			mgmtPortDpu := newManagementPortRepresentor(types.K8sMgmtIntfName, types.K8sMgmtIntfName, cfg, ovsClient)
@@ -250,7 +250,10 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			Expect(mgmtPortDpu.checkRepresentorPortHealth()).To(Succeed())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			netlinkOpsMock.AssertExpectations(GinkgoT())
-		})
+		},
+			Entry("default integration bridge", "br-int"),
+			Entry("configured integration bridge", "br-instance"),
+		)
 
 		DescribeTable("Rejects alias recovery without a usable original name", func(alias string) {
 			config.OvnKubeNode.Mode = types.NodeModeDPU

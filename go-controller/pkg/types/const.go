@@ -68,8 +68,10 @@ const (
 	GWRouterToExtSwitchPrefix  = "rtoe-"
 	EgressGWSwitchPrefix       = "exgw-"
 	PatchPortPrefix            = "patch-"
-	PatchPortSuffix            = "-to-br-int"
 	MACVRFPortPrefix           = "macvrf-"
+
+	// OVNOpenFlowProbeExternalID is shared by controllers on the same OVS database.
+	OVNOpenFlowProbeExternalID = "ovn-bridge-remote-probe-interval"
 
 	// types.OVNLayer2Switch is the name of layer2 topology switch
 	OVNLayer2Switch = "ovn_layer2_switch"
