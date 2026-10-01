@@ -130,9 +130,11 @@ func NewManagementPortController(
 		c.ports[netdevPort] = newManagementPortNetdev(deviceID, cfg, routeManager, ovsClient)
 	}
 	if hasRepresentor {
-		ifName := types.K8sMgmtIntfName
+		// Keep the DPU-side representor's native name. The management-port
+		// external ID associates it with the host-side ovn-k8s-mp0 interface.
+		ifName := repDevName
 		if hasNetdev {
-			ifName += "_0"
+			ifName = types.K8sMgmtIntfName + "_0"
 		}
 		c.ports[representorPort] = newManagementPortRepresentor(ifName, repDevName, cfg, ovsClient)
 	}
