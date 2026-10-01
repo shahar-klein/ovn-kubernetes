@@ -29,6 +29,8 @@ import (
 
 var errMgmtPortDeviceNotFound = errors.New("management port PCI device not found")
 
+const ovnOrigMgmtPortRepNameExternalID = "ovn-orig-mgmt-port-rep-name"
+
 type managementPortRepresentor struct {
 	cfg        *managementPortConfig
 	ifName     string
@@ -53,6 +55,9 @@ func newManagementPortRepresentor(name, repDevName string, cfg *managementPortCo
 func (mp *managementPortRepresentor) create() error {
 	if !config.OvnKubeNode.IsPrimaryDPU {
 		return nil
+	}
+	if err := mp.migrateLegacyRepresentorName(); err != nil {
+		return err
 	}
 
 	klog.V(5).Infof("Lookup representor link and existing management port for '%v'", mp.repDevName)
@@ -79,7 +84,7 @@ func (mp *managementPortRepresentor) create() error {
 	// associated network name and management port device name
 	externalIDs := []string{fmt.Sprintf("%s=%s", types.OvnManagementPortNameExternalID, types.K8sMgmtIntfName)}
 	if mp.repDevName != mp.ifName {
-		externalIDs = append(externalIDs, fmt.Sprintf("ovn-orig-mgmt-port-rep-name=%s", mp.repDevName))
+		externalIDs = append(externalIDs, fmt.Sprintf("%s=%s", ovnOrigMgmtPortRepNameExternalID, mp.repDevName))
 	}
 	err = createManagementPortOVSRepresentor(types.DefaultNetworkName, mp.ifName, types.K8sPrefix+mp.cfg.nodeName, config.Default.MTU, externalIDs)
 	if err != nil {
@@ -90,8 +95,74 @@ func (mp *managementPortRepresentor) create() error {
 	return nil
 }
 
+// migrateLegacyRepresentorName restores a DPU management-port representor that was
+// renamed to ovn-k8s-mp0 by an earlier version. An existing OVS interface must be
+// non-internal and carry a saved original name; another instance may own an
+// internal interface with this name. If the OVS row is gone, use the alias on
+// the representor identified by device discovery.
+func (mp *managementPortRepresentor) migrateLegacyRepresentorName() error {
+	if !config.IsModeDPU() || mp.ovsClient == nil {
+		return nil
+	}
+
+	legacyIface, err := ovsops.GetOVSInterface(mp.ovsClient, types.K8sMgmtIntfName)
+	if errors.Is(err, libovsdbclient.ErrNotFound) {
+		return mp.migrateLegacyRepresentorNameFromAlias()
+	}
+	if err != nil {
+		return fmt.Errorf("failed to look up legacy management port representor %s: %w", types.K8sMgmtIntfName, err)
+	}
+	savedRepName := legacyIface.ExternalIDs[ovnOrigMgmtPortRepNameExternalID]
+	if legacyIface.Type == "internal" || savedRepName == "" || savedRepName == types.K8sMgmtIntfName {
+		return nil
+	}
+
+	klog.Infof("Restoring management port representor name from %s to %s", types.K8sMgmtIntfName, savedRepName)
+	if err := DeleteManagementPortRepInterface(types.DefaultNetworkName, types.K8sMgmtIntfName, savedRepName); err != nil {
+		return fmt.Errorf("failed to restore management port representor name from %s to %s: %w",
+			types.K8sMgmtIntfName, savedRepName, err)
+	}
+	mp.repDevName = savedRepName
+	mp.ifName = savedRepName
+	return nil
+}
+
+// migrateLegacyRepresentorNameFromAlias uses the link alias to recover when
+// deleting the OVS row has left the representor named ovn-k8s-mp0. Only recover
+// the representor identified by device discovery, and reject unusable or
+// occupied aliases to avoid reattaching it under the colliding legacy name.
+func (mp *managementPortRepresentor) migrateLegacyRepresentorNameFromAlias() error {
+	if mp.repDevName != types.K8sMgmtIntfName {
+		return nil
+	}
+	link, err := util.GetNetLinkOps().LinkByName(mp.repDevName)
+	if err != nil {
+		return fmt.Errorf("failed to look up legacy management port representor %s: %w", mp.repDevName, err)
+	}
+	savedRepName := link.Attrs().Alias
+	if savedRepName == "" || savedRepName == types.K8sMgmtIntfName {
+		return fmt.Errorf("cannot restore management port representor %s: OVS interface is missing and link alias %q does not identify its original name", mp.repDevName, savedRepName)
+	}
+	if _, err = util.GetNetLinkOps().LinkByName(savedRepName); err == nil {
+		return fmt.Errorf("cannot restore management port representor %s: original name %s is already in use", mp.repDevName, savedRepName)
+	} else if !util.GetNetLinkOps().IsLinkNotFoundError(err) {
+		return fmt.Errorf("failed to check original management port representor name %s: %w", savedRepName, err)
+	}
+
+	klog.Infof("Restoring management port representor name from %s to alias %s", mp.repDevName, savedRepName)
+	if err = util.GetNetLinkOps().LinkSetDown(link); err != nil {
+		return fmt.Errorf("failed to bring down legacy management port representor %s: %w", mp.repDevName, err)
+	}
+	if err = util.GetNetLinkOps().LinkSetName(link, savedRepName); err != nil {
+		return fmt.Errorf("failed to restore management port representor name from %s to %s: %w", mp.repDevName, savedRepName, err)
+	}
+	mp.repDevName = savedRepName
+	mp.ifName = savedRepName
+	return nil
+}
+
 func (mp *managementPortRepresentor) checkRepresentorPortHealth() error {
-	// After host reboot, management port link name changes back to default name.
+	// A DPU reboot recreates the management-port representor under its native name.
 	link, err := util.GetNetLinkOps().LinkByName(mp.ifName)
 	if err != nil {
 		klog.Warningf("Failed to get link device %s: %v", mp.ifName, err)
