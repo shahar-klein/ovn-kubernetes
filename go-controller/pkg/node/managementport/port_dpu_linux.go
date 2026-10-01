@@ -39,7 +39,7 @@ type managementPortRepresentor struct {
 
 // newManagementPortRepresentor creates a new managementPort representor
 // For management port representor only.
-// name is types.K8sMgmtIntfName (on dpu mode node) or types.K8sMgmtIntfName+"_0" (on full mode)
+// name is the native representor name on a DPU mode node or types.K8sMgmtIntfName+"_0" on a full mode node.
 // repDevName is the representor VF device name
 func newManagementPortRepresentor(name, repDevName string, cfg *managementPortConfig, ovsClient libovsdbclient.Client) *managementPortRepresentor {
 	return &managementPortRepresentor{
@@ -69,7 +69,8 @@ func (mp *managementPortRepresentor) create() error {
 	}
 
 	klog.V(5).Infof("Setup representor management port: %s", link.Attrs().Name)
-	// configure management port: rename representor device to specified management port name, set MTU and bring the link up
+	// Configure the management port representor and bring the link up. In DPU mode
+	// mp.ifName is the native representor name, so the link is not renamed.
 	err = bringupManagementPortLink(types.DefaultNetworkName, link, nil, mp.ifName, config.Default.MTU)
 	if err != nil {
 		return fmt.Errorf("update management port for default network failed: %v", err)
