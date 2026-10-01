@@ -73,7 +73,8 @@ var _ = Describe("Mananagement port DPU tests", func() {
 
 		ovsClient, ovsCleanup, err = libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
 			OVSData: []libovsdbtest.TestData{
-				&vswitchd.OpenvSwitch{UUID: "root-ovs"},
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"br-int-uuid"}},
+				&vswitchd.Bridge{UUID: "br-int-uuid", Name: "br-int"},
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -153,6 +154,203 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			Expect(mgmtPortDpu.link).To(Equal(linkMock))
+		})
+
+		DescribeTable("Migrates a legacy ovn-k8s-mp0 representor back to its native name", func(discoveredRepName string) {
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			config.Default.MTU = 1400
+			cfg := &managementPortConfig{nodeName: "k8s-worker0"}
+			const repName = "enp3s0f0v0"
+			mgmtPortDpu := newManagementPortRepresentor(discoveredRepName, discoveredRepName, cfg, ovsClient)
+
+			Expect(ovsops.CreateOrUpdatePodPort(
+				ovsClient,
+				"br-int",
+				types.K8sMgmtIntfName,
+				&vswitchd.Port{Name: types.K8sMgmtIntfName},
+				&vswitchd.Interface{
+					Name: types.K8sMgmtIntfName,
+					ExternalIDs: map[string]string{
+						ovnOrigMgmtPortRepNameExternalID: repName,
+					},
+				},
+			)).To(Succeed())
+
+			linkMock := &mocks.Link{}
+			linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: types.K8sMgmtIntfName, MTU: config.Default.MTU}).Once()
+			linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: repName, MTU: config.Default.MTU, Flags: net.FlagUp})
+			netlinkOpsMock.On("LinkByName", repName).Return(nil, fmt.Errorf("link not found")).Once()
+			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(linkMock, nil).Once()
+			netlinkOpsMock.On("AddrList", linkMock, netlink.FAMILY_ALL).Return([]netlink.Addr{}, nil)
+			netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
+			netlinkOpsMock.On("LinkSetName", linkMock, repName).Return(nil)
+			netlinkOpsMock.On("LinkByName", repName).Return(linkMock, nil).Twice()
+			netlinkOpsMock.On("LinkSetUp", linkMock).Return(nil)
+
+			execMock.AddFakeCmdsNoOutputNoError([]string{
+				"ovs-vsctl --timeout=15 --if-exists del-port br-int " + types.K8sMgmtIntfName,
+			})
+			execMock.AddFakeCmd(&ovntest.ExpectedCmd{
+				Cmd: genGetOvsEntry("bridge", "br-int", "datapath_type", ""),
+			})
+			execMock.AddFakeCmd(&ovntest.ExpectedCmd{
+				Cmd: genOVSAddMgmtPortCmd(cfg.nodeName, repName),
+			})
+
+			Expect(mgmtPortDpu.create()).To(Succeed())
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			Expect(mgmtPortDpu.link).To(Equal(linkMock))
+			Expect(mgmtPortDpu.ifName).To(Equal(repName))
+			Expect(mgmtPortDpu.repDevName).To(Equal(repName))
+			Expect(mgmtPortDpu.checkRepresentorPortHealth()).To(Succeed())
+			netlinkOpsMock.AssertExpectations(GinkgoT())
+		},
+			Entry("discovery returns the current Linux name", types.K8sMgmtIntfName),
+			Entry("discovery returns the native name", "enp3s0f0v0"),
+		)
+
+		It("Restores the discovered legacy representor from its alias without an OVS row", func() {
+			const bridgeName = "br-int"
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			config.Default.MTU = 1400
+			cfg := &managementPortConfig{nodeName: "k8s-worker0"}
+			const repName = "enp3s0f0v0"
+			mgmtPortDpu := newManagementPortRepresentor(types.K8sMgmtIntfName, types.K8sMgmtIntfName, cfg, ovsClient)
+			link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Name: types.K8sMgmtIntfName, Alias: repName, MTU: config.Default.MTU,
+			}}
+			linkNotFound := fmt.Errorf("link not found")
+			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(link, nil).Once()
+			netlinkOpsMock.On("LinkByName", repName).Return(nil, linkNotFound).Once()
+			netlinkOpsMock.On("IsLinkNotFoundError", linkNotFound).Return(true).Once()
+			netlinkOpsMock.On("LinkSetDown", link).Return(nil).Once()
+			netlinkOpsMock.On("LinkSetName", link, repName).Run(func(mock.Arguments) {
+				link.Name = repName
+			}).Return(nil).Once()
+			netlinkOpsMock.On("LinkByName", repName).Return(link, nil).Times(3)
+			netlinkOpsMock.On("LinkSetUp", link).Run(func(mock.Arguments) {
+				link.Flags |= net.FlagUp
+			}).Return(nil).Twice()
+
+			for range 2 {
+				execMock.AddFakeCmdsNoOutputNoError([]string{
+					genGetOvsEntry("bridge", bridgeName, "datapath_type", ""),
+					fmt.Sprintf("ovs-vsctl --timeout=15 -- --may-exist add-port %s %s -- set interface %s "+
+						"external-ids:iface-id=%s external-ids:%s=%s",
+						bridgeName, repName, repName, types.K8sPrefix+cfg.nodeName,
+						types.OvnManagementPortNameExternalID, types.K8sMgmtIntfName),
+				})
+				Expect(mgmtPortDpu.create()).To(Succeed())
+				Expect(link.Name).To(Equal(repName))
+				Expect(link.Alias).To(Equal(repName))
+				Expect(mgmtPortDpu.ifName).To(Equal(repName))
+				Expect(mgmtPortDpu.repDevName).To(Equal(repName))
+				Expect(mgmtPortDpu.link).To(Equal(link))
+			}
+			Expect(mgmtPortDpu.checkRepresentorPortHealth()).To(Succeed())
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			netlinkOpsMock.AssertExpectations(GinkgoT())
+		})
+
+		DescribeTable("Rejects alias recovery without a usable original name", func(alias string) {
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			mgmtPortDpu := newManagementPortRepresentor(types.K8sMgmtIntfName, types.K8sMgmtIntfName,
+				&managementPortConfig{nodeName: "k8s-worker0"}, ovsClient)
+			link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: types.K8sMgmtIntfName, Alias: alias}}
+			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(link, nil).Once()
+
+			Expect(mgmtPortDpu.create()).To(MatchError(ContainSubstring("does not identify its original name")))
+			Expect(mgmtPortDpu.repDevName).To(Equal(types.K8sMgmtIntfName))
+			Expect(mgmtPortDpu.ifName).To(Equal(types.K8sMgmtIntfName))
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			netlinkOpsMock.AssertExpectations(GinkgoT())
+		},
+			Entry("empty alias", ""),
+			Entry("alias is the legacy name", types.K8sMgmtIntfName),
+		)
+
+		DescribeTable("Rejects alias recovery when the original name cannot be used", func(lookupErr error, message string) {
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			const repName = "enp3s0f0v0"
+			mgmtPortDpu := newManagementPortRepresentor(types.K8sMgmtIntfName, types.K8sMgmtIntfName,
+				&managementPortConfig{nodeName: "k8s-worker0"}, ovsClient)
+			link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: types.K8sMgmtIntfName, Alias: repName}}
+			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(link, nil).Once()
+			var existingLink netlink.Link
+			if lookupErr == nil {
+				existingLink = &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: repName}}
+			} else {
+				netlinkOpsMock.On("IsLinkNotFoundError", lookupErr).Return(false).Once()
+			}
+			netlinkOpsMock.On("LinkByName", repName).Return(existingLink, lookupErr).Once()
+
+			Expect(mgmtPortDpu.create()).To(MatchError(ContainSubstring(message)))
+			Expect(mgmtPortDpu.repDevName).To(Equal(types.K8sMgmtIntfName))
+			Expect(mgmtPortDpu.ifName).To(Equal(types.K8sMgmtIntfName))
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			netlinkOpsMock.AssertExpectations(GinkgoT())
+		},
+			Entry("original name is occupied", nil, "already in use"),
+			Entry("target lookup fails", fmt.Errorf("lookup failed"), "failed to check original management port representor name"),
+		)
+
+		DescribeTable("Skips internal legacy interfaces and unusable saved names", func(discoveredRepName, ifaceType, savedRepName string) {
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			cfg := &managementPortConfig{nodeName: "k8s-worker0"}
+			mgmtPortDpu := newManagementPortRepresentor(discoveredRepName, discoveredRepName, cfg, ovsClient)
+			Expect(ovsops.CreateOrUpdatePodPort(
+				ovsClient,
+				"br-int",
+				types.K8sMgmtIntfName,
+				&vswitchd.Port{Name: types.K8sMgmtIntfName},
+				&vswitchd.Interface{
+					Name: types.K8sMgmtIntfName,
+					Type: ifaceType,
+					ExternalIDs: map[string]string{
+						ovnOrigMgmtPortRepNameExternalID: savedRepName,
+					},
+				},
+			)).To(Succeed())
+
+			Expect(mgmtPortDpu.migrateLegacyRepresentorName()).To(Succeed())
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			Expect(netlinkOpsMock.Calls).To(BeEmpty())
+			Expect(mgmtPortDpu.ifName).To(Equal(discoveredRepName))
+			Expect(mgmtPortDpu.repDevName).To(Equal(discoveredRepName))
+		},
+			Entry("internal interface", types.K8sMgmtIntfName, "internal", "enp3s0f0v0"),
+			Entry("missing original name", types.K8sMgmtIntfName, "", ""),
+			Entry("original name is still the legacy name", types.K8sMgmtIntfName, "", types.K8sMgmtIntfName),
+		)
+
+		It("Does not migrate another instance's internal ovn-k8s-mp0 interface", func() {
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			config.Default.MTU = 1400
+			cfg := &managementPortConfig{nodeName: "k8s-worker0"}
+			const repName = "enp3s0f0v0"
+			mgmtPortDpu := newManagementPortRepresentor(repName, repName, cfg, ovsClient)
+
+			Expect(ovsops.CreateOrUpdatePodPort(
+				ovsClient,
+				"br-int",
+				types.K8sMgmtIntfName,
+				&vswitchd.Port{Name: types.K8sMgmtIntfName},
+				&vswitchd.Interface{Name: types.K8sMgmtIntfName, Type: "internal"},
+			)).To(Succeed())
+
+			linkMock := &mocks.Link{}
+			linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: repName, MTU: config.Default.MTU})
+			netlinkOpsMock.On("LinkByName", repName).Return(linkMock, nil)
+			netlinkOpsMock.On("LinkSetUp", linkMock).Return(nil)
+			execMock.AddFakeCmd(&ovntest.ExpectedCmd{
+				Cmd: genGetOvsEntry("bridge", "br-int", "datapath_type", ""),
+			})
+			execMock.AddFakeCmd(&ovntest.ExpectedCmd{
+				Cmd: genOVSAddMgmtPortCmd(cfg.nodeName, repName),
+			})
+
+			Expect(mgmtPortDpu.create()).To(Succeed())
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 		})
 	})
 
