@@ -6,6 +6,7 @@ package controllermanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -149,6 +150,27 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 	validMpx.Insert(util.GetNetworkScopedK8sMgmtHostIntfName(0) + "_0")
 
 	if !config.IsModeDPUHost() && ncm.ovsClient != nil {
+		// The OVS database can be shared by multiple instances. Restrict both
+		// management-port searches to interfaces on this instance's bridge.
+		bridgeName := util.GetOVSIntegrationBridgeName()
+		bridgeInterfaceUUIDs := sets.New[string]()
+		bridge, err := ovsops.GetBridge(ncm.ovsClient, bridgeName)
+		if err == nil {
+			bridgePortUUIDs := sets.New(bridge.Ports...)
+			var ports []*vswitchd.Port
+			ports, err = ovsops.FindOVSPortsWithPredicate(ncm.ovsClient, func(port *vswitchd.Port) bool {
+				return bridgePortUUIDs.Has(port.UUID)
+			})
+			if err == nil {
+				for _, port := range ports {
+					bridgeInterfaceUUIDs.Insert(port.Interfaces...)
+				}
+			}
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to find interfaces on integration bridge %s: %w", bridgeName, err))
+		}
+
 		// then get all existing management ports for primary UDNs
 		// internal management port map, key is managementPortIfName (types.K8sMgmtIntfNamePrefix + <networkID>), value is management port OVS interface name
 		internalMgmtPorts := make(map[string]string)
@@ -162,7 +184,7 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 
 		// first find all internal management ports
 		p := func(item *vswitchd.Interface) bool {
-			if item.Type == "internal" && strings.HasPrefix(item.Name, ovntypes.K8sMgmtIntfNamePrefix) {
+			if bridgeInterfaceUUIDs.Has(item.UUID) && item.Type == "internal" && strings.HasPrefix(item.Name, ovntypes.K8sMgmtIntfNamePrefix) {
 				return true
 			}
 			return false
@@ -176,7 +198,7 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 
 		// then find all management port OVS interface for representor
 		p = func(item *vswitchd.Interface) bool {
-			if item.Type == "internal" {
+			if !bridgeInterfaceUUIDs.Has(item.UUID) || item.Type == "internal" {
 				return false
 			}
 			_, ok := item.ExternalIDs[ovntypes.OvnManagementPortNameExternalID]
@@ -478,7 +500,7 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 			// SDN-1388 During host reboot, VF representors will be removed and added back on DPU side.
 			// Do not delete VF representors from br-int accidentally in that temporary state.
 			if config.OvnKubeNode.Mode == ovntypes.NodeModeFull {
-				checkForStaleOVSInternalPorts()
+				ncm.checkForStaleOVSInternalPorts()
 			}
 			ncm.checkForStaleOVSPodInterfaces()
 		}, time.Minute, ncm.stopChan)
@@ -783,52 +805,63 @@ func (ncm *NodeControllerManager) addEgressIPARPBlockRules(egressIPs []string) e
 	return nil
 }
 
-// checkForStaleOVSInternalPorts checks for OVS internal ports without any ofport assigned,
-// they are stale ports that must be deleted
-func checkForStaleOVSInternalPorts() {
-	// Track how long scrubbing stale interfaces takes
+// checkForStaleOVSInternalPorts removes interfaces with ofport=-1 only from
+// this instance's integration bridge, preserving the management ports.
+func (ncm *NodeControllerManager) checkForStaleOVSInternalPorts() {
 	start := time.Now()
 	defer func() {
 		klog.V(6).Infof("CheckForStaleOVSInternalPorts took %v", time.Since(start))
 	}()
 
-	stdout, _, err := util.RunOVSVsctl("--data=bare", "--no-headings", "--columns=name", "find",
-		"interface", "ofport=-1")
+	bridgeName := util.GetOVSIntegrationBridgeName()
+	bridge, err := ovsops.GetBridge(ncm.ovsClient, bridgeName)
 	if err != nil {
-		klog.Errorf("Failed to list OVS interfaces with ofport set to -1")
+		// The health check can run before the integration bridge is created.
+		if !errors.Is(err, client.ErrNotFound) {
+			klog.Errorf("Failed to get integration bridge %s: %v", bridgeName, err)
+		}
 		return
 	}
-	if len(stdout) == 0 {
+
+	// Other instances' interfaces can temporarily have ofport=-1 while their
+	// devices are being initialized. Restrict the search to this integration
+	// bridge; gateway bridges and other instances' bridges are outside its scope.
+	bridgePortUUIDs := sets.New(bridge.Ports...)
+	ports, err := ovsops.FindOVSPortsWithPredicate(ncm.ovsClient, func(port *vswitchd.Port) bool {
+		return bridgePortUUIDs.Has(port.UUID) && port.Name != bridgeName
+	})
+	if err != nil {
+		klog.Errorf("Failed to list ports on integration bridge %s: %v", bridgeName, err)
 		return
 	}
-	// Batched command length overload shouldn't be a worry here since the number
-	// of interfaces per node should never be very large
-	// TODO: change this to use libovsdb
-	staleInterfaceArgs := []string{}
-	values := strings.Split(stdout, "\n\n")
-	for _, val := range values {
-		if val == ovntypes.K8sMgmtIntfName || val == ovntypes.K8sMgmtIntfName+"_0" {
+	interfacePorts := make(map[string]string)
+	for _, port := range ports {
+		for _, uuid := range port.Interfaces {
+			interfacePorts[uuid] = port.Name
+		}
+	}
+	interfaces, err := ovsops.FindInterfacesWithPredicate(ncm.ovsClient, func(iface *vswitchd.Interface) bool {
+		return interfacePorts[iface.UUID] != "" && iface.Ofport != nil && *iface.Ofport == -1
+	})
+	if err != nil {
+		klog.Errorf("Failed to list interfaces with ofport=-1 on integration bridge %s: %v", bridgeName, err)
+		return
+	}
+
+	stalePorts := sets.New[string]()
+	for _, iface := range interfaces {
+		if iface.Name == ovntypes.K8sMgmtIntfName || iface.Name == ovntypes.K8sMgmtIntfName+"_0" {
 			klog.Errorf("Management port %s is missing. Perhaps the host rebooted "+
-				"or SR-IOV VFs were disabled on the host.", val)
+				"or SR-IOV VFs were disabled on the host.", iface.Name)
 			continue
 		}
-		klog.Warningf("Found stale interface %s, so queuing it to be deleted", val)
-		if len(staleInterfaceArgs) > 0 {
-			staleInterfaceArgs = append(staleInterfaceArgs, "--")
+		stalePorts.Insert(interfacePorts[iface.UUID])
+	}
+	for portName := range stalePorts {
+		klog.Warningf("Found stale OVS port %s on integration bridge %s, deleting it", portName, bridgeName)
+		if err := ovsops.DeletePortWithInterfaces(ncm.ovsClient, bridgeName, portName); err != nil {
+			klog.Errorf("Failed to delete stale OVS port %s from integration bridge %s: %v", portName, bridgeName, err)
 		}
-
-		staleInterfaceArgs = append(staleInterfaceArgs, "--if-exists", "--with-iface", "del-port", val)
-	}
-
-	// Don't call ovs if all interfaces were skipped in the loop above
-	if len(staleInterfaceArgs) == 0 {
-		return
-	}
-
-	_, stderr, err := util.RunOVSVsctl(staleInterfaceArgs...)
-	if err != nil {
-		klog.Errorf("Failed to delete OVS port/interfaces: stderr: %s (%v)",
-			stderr, err)
 	}
 }
 

@@ -36,27 +36,12 @@ import (
 	corelistermocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/mocks/k8s.io/client-go/listers/core/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	utilMocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
-
-func genListStalePortsCmd() string {
-	return "ovs-vsctl --timeout=15 --data=bare --no-headings --columns=name find interface ofport=-1"
-}
-
-func genDeleteStalePortCmd(ifaces ...string) string {
-	staleIfacesCmd := ""
-	for _, iface := range ifaces {
-		if len(staleIfacesCmd) > 0 {
-			staleIfacesCmd += fmt.Sprintf(" -- --if-exists --with-iface del-port %s", iface)
-		} else {
-			staleIfacesCmd += fmt.Sprintf("ovs-vsctl --timeout=15 --if-exists --with-iface del-port %s", iface)
-		}
-	}
-	return staleIfacesCmd
-}
 
 func newTestOVSClient(ovsData []libovsdbtest.TestData) (libovsdbclient.Client, *libovsdbtest.Context) {
 	ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
@@ -110,34 +95,87 @@ var _ = Describe("Healthcheck tests", func() {
 	})
 
 	Describe("checkForStaleOVSInternalPorts", func() {
+		DescribeTable("only removes failed ports from this instance's integration bridge",
+			func(bridgeName, peerBridgeName string) {
+				config.Default.OvnBridgeName = bridgeName
+				failedOfport, validOfport := -1, 5
+				root := &vswitchd.OpenvSwitch{UUID: "root-ovs"}
+				data := []libovsdbtest.TestData{root}
+				var ownBridge *vswitchd.Bridge
+				preservedPorts := make(map[string]string)
+				addPort := func(bridge *vswitchd.Bridge, portName, ifaceName, ifaceType string, ofport *int) {
+					port, iface := ovsPortAndInterface("port-"+portName+"-uuid", "iface-"+ifaceName+"-uuid", portName, nil)
+					iface.Name, iface.Type, iface.Ofport = ifaceName, ifaceType, ofport
+					bridge.Ports = append(bridge.Ports, port.UUID)
+					data = append(data, port, iface)
+					preservedPorts[portName] = ifaceName
+				}
+				for _, name := range []string{bridgeName, peerBridgeName, "br-gw-own", "br-gw-peer"} {
+					bridge := &vswitchd.Bridge{UUID: name + "-uuid", Name: name}
+					root.Bridges = append(root.Bridges, bridge.UUID)
+					data = append(data, bridge)
+					if name == bridgeName {
+						ownBridge = bridge
+						continue
+					}
+					// Unmarked gateways are also preserved while another stack
+					// is still bringing up their devices.
+					addPort(bridge, name+"-port", name+"-iface", "", &failedOfport)
+				}
+				addPort(ownBridge, "stale-internal", "stale-internal", "internal", &failedOfport)
+				addPort(ownBridge, "stale-representor", "stale-representor", "", &failedOfport)
+				addPort(ownBridge, "stale-port", "stale-interface", "", &failedOfport)
+				addPort(ownBridge, "healthy-port", "healthy-port", "internal", &validOfport)
+				addPort(ownBridge, "pending-port", "pending-port", "internal", nil)
+				addPort(ownBridge, bridgeName, bridgeName, "internal", &failedOfport)
+				for _, name := range []string{types.K8sMgmtIntfName, types.K8sMgmtIntfName + "_0"} {
+					addPort(ownBridge, name, name, "internal", &failedOfport)
+				}
+				ovsClient, cleanup := newTestOVSClient(data)
+				DeferCleanup(cleanup.Cleanup)
+				ncm := &NodeControllerManager{ovsClient: ovsClient}
+				ncm.checkForStaleOVSInternalPorts()
 
-		Context("bridge has stale ports", func() {
-			It("removes stale ports from bridge", func() {
-				execMock.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd:    genListStalePortsCmd(),
-					Output: "foo\n\nbar\n\n" + types.K8sMgmtIntfName + "\n\n",
-					Err:    nil,
-				})
-				execMock.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd:    genDeleteStalePortCmd("foo", "bar"),
-					Output: "",
-					Err:    nil,
-				})
-				checkForStaleOVSInternalPorts()
-				Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
-			})
-		})
+				for _, portName := range []string{"stale-internal", "stale-representor", "stale-port"} {
+					ifaceName := preservedPorts[portName]
+					delete(preservedPorts, portName)
+					Eventually(func() bool {
+						_, err := libovsdbops.GetOVSPort(ovsClient, portName)
+						return errors.Is(err, libovsdbclient.ErrNotFound)
+					}, 3*time.Second, 10*time.Millisecond).Should(BeTrue(), "stale port %s was not deleted", portName)
+					Eventually(func() bool {
+						_, err := libovsdbops.GetOVSInterface(ovsClient, ifaceName)
+						return errors.Is(err, libovsdbclient.ErrNotFound)
+					}, 3*time.Second, 10*time.Millisecond).Should(BeTrue(), "stale interface %s was not deleted", ifaceName)
+				}
+				for portName, ifaceName := range preservedPorts {
+					_, err := libovsdbops.GetOVSPort(ovsClient, portName)
+					Expect(err).NotTo(HaveOccurred(), "port %s should be preserved", portName)
+					_, err = libovsdbops.GetOVSInterface(ovsClient, ifaceName)
+					Expect(err).NotTo(HaveOccurred(), "interface %s should be preserved", ifaceName)
+				}
+			},
+			Entry("default integration bridge", "br-int", "br-int-blue"),
+			Entry("named integration bridge", "br-int-blue", "br-int"),
+		)
 
-		Context("bridge does not have stale ports", func() {
-			It("Does not remove any ports from bridge", func() {
-				execMock.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd:    genListStalePortsCmd(),
-					Output: types.K8sMgmtIntfName + "\n\n",
-					Err:    nil,
-				})
-				checkForStaleOVSInternalPorts()
-				Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+		It("preserves other bridges when this instance's integration bridge is not created yet", func() {
+			config.Default.OvnBridgeName = "br-int-blue"
+			failedOfport := -1
+			port, iface := ovsPortAndInterface("peer-port-uuid", "peer-iface-uuid", "peer-port", nil)
+			iface.Ofport = &failedOfport
+			ovsClient, cleanup := newTestOVSClient([]libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"peer-bridge-uuid"}},
+				&vswitchd.Bridge{UUID: "peer-bridge-uuid", Name: "br-int", Ports: []string{port.UUID}},
+				port, iface,
 			})
+			DeferCleanup(cleanup.Cleanup)
+			ncm := &NodeControllerManager{ovsClient: ovsClient}
+			ncm.checkForStaleOVSInternalPorts()
+			_, err := libovsdbops.GetOVSPort(ovsClient, port.Name)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = libovsdbops.GetOVSInterface(ovsClient, iface.Name)
+			Expect(err).NotTo(HaveOccurred())
 		})
 	})
 
@@ -294,6 +332,75 @@ var _ = Describe("Healthcheck tests", func() {
 			})
 		})
 
+	})
+
+	Describe("syncManagementPorts", func() {
+		DescribeTable("only cleans OVS management ports on the integration bridge", func(bridgeName, ifaceType string, bridgeExists bool) {
+			// DPU mode isolates OVS cleanup from the separate Linux-link sweep.
+			config.OvnKubeNode.Mode = types.NodeModeDPU
+			config.Default.OvnBridgeName = bridgeName
+			bridgeName = util.GetOVSIntegrationBridgeName()
+
+			newMgmtPort := func(id, name string, networkID uint) (*vswitchd.Port, *vswitchd.Interface) {
+				extIDs := map[string]string{}
+				if ifaceType != "internal" {
+					extIDs[types.OvnManagementPortNameExternalID] = util.GetNetworkScopedK8sMgmtHostIntfName(networkID)
+				}
+				port, iface := ovsPortAndInterface(id+"-port", id+"-iface", name, extIDs)
+				iface.Type = ifaceType
+				return port, iface
+			}
+			ownName := util.GetNetworkScopedK8sMgmtHostIntfName(1000)
+			peerName := util.GetNetworkScopedK8sMgmtHostIntfName(2000)
+			defaultName := types.K8sMgmtIntfName
+			if ifaceType != "internal" {
+				ownName, peerName, defaultName = "rep-own", "rep-peer", "rep-default"
+			}
+			ownPort, ownIface := newMgmtPort("own", ownName, 1000)
+			peerPort, peerIface := newMgmtPort("peer", peerName, 2000)
+			defaultPort, defaultIface := newMgmtPort("default", defaultName, 0)
+			ovsRoot := &vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"peer-bridge"}}
+			ovsData := []libovsdbtest.TestData{
+				ovsRoot,
+				&vswitchd.Bridge{UUID: "peer-bridge", Name: "br-peer", Ports: []string{peerPort.UUID}},
+				peerPort, peerIface,
+			}
+			if bridgeExists {
+				ovsRoot.Bridges = append(ovsRoot.Bridges, "own-bridge")
+				ovsData = append(ovsData,
+					&vswitchd.Bridge{UUID: "own-bridge", Name: bridgeName, Ports: []string{ownPort.UUID, defaultPort.UUID}},
+					ownPort, ownIface, defaultPort, defaultIface)
+			}
+			ovsClient, ovsCleanup := newTestOVSClient(ovsData)
+			DeferCleanup(ovsCleanup.Cleanup)
+
+			originalNetlinkOps := util.GetNetLinkOps()
+			netlinkOpsMock := &utilMocks.NetLinkOps{}
+			util.SetNetLinkOpMockInst(netlinkOpsMock)
+			DeferCleanup(func() { util.SetNetLinkOpMockInst(originalNetlinkOps) })
+			if bridgeExists {
+				execMock.AddFakeCmdsNoOutputNoError([]string{
+					fmt.Sprintf("ovs-vsctl --timeout=15 --if-exists del-port %s %s", bridgeName, ownName),
+				})
+				linkNotFound := errors.New("link not found")
+				netlinkOpsMock.On("LinkByName", ownName).Return(nil, linkNotFound).Once()
+				if ifaceType != "internal" {
+					netlinkOpsMock.On("IsLinkNotFoundError", linkNotFound).Return(true).Once()
+				}
+			}
+
+			ncm := &NodeControllerManager{ovsClient: ovsClient}
+			Expect(ncm.syncManagementPorts()).To(Succeed())
+			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
+			netlinkOpsMock.AssertExpectations(GinkgoT())
+		},
+			Entry("internal ports on the default bridge", "", "internal", true),
+			Entry("representors on the default bridge", "", "", true),
+			Entry("internal ports on a configured bridge", "br-instance", "internal", true),
+			Entry("representors on a configured bridge", "br-instance", "", true),
+			Entry("missing bridge does not select peer internal ports", "br-missing", "internal", false),
+			Entry("missing bridge does not select peer representors", "br-missing", "", false),
+		)
 	})
 
 	Describe("NewNodeControllerManager", func() {
