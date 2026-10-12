@@ -3559,7 +3559,7 @@ case ${cmd} in
   cleanup-ovs-server
   ;;
 "cleanup-ovn-node")
-  cleanup-ovn-node
+  cleanup-ovn-node || exit $?
   ;;
 "ovs-metrics")
   ovs-metrics

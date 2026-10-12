@@ -290,6 +290,9 @@ const (
 	// so that overlapping CNCs don't interfere with each other's cleanup.
 	NetworkConnectServiceLBGroupPrefix = "cnc_svc_"
 
+	// GatewayBridgeOwnerExternalID is shared by all instances; its value is the owning chassis.
+	GatewayBridgeOwnerExternalID = "ovn-k8s-gateway-owner"
+
 	// lagacy key for network name external-id
 	LegacyNetworkExternalID = "network_name"
 	// key for network name external-id

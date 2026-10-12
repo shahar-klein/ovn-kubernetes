@@ -295,6 +295,7 @@ func shareGatewayInterfaceTest(app *cli.App, testNS ns.NetNS,
 
 		ovsClient, ovsCleanup := newTestOVSClient()
 		defer ovsCleanup.Cleanup()
+		Expect(ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{"system-id": systemID})).To(Succeed())
 
 		// Make Management port
 		hostSubnets := ovntest.MustParseIPNets(nodeSubnet)
@@ -749,7 +750,7 @@ func shareGatewayInterfaceDPUTest(app *cli.App, testNS ns.NetNS,
 			// can resolve via libovsdb.
 			ovsClient, ovsCleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
 				OVSData: []libovsdbtest.TestData{
-					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"brphys-uuid"}},
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", ExternalIDs: map[string]string{"system-id": "cb9ec8fa-b409-4ef3-9f42-d9283c47aac6"}, Bridges: []string{"brphys-uuid"}},
 					&vswitchd.Bridge{UUID: "brphys-uuid", Name: brphys, Ports: []string{"p0-port-uuid", "pf0hpf-port-uuid"}},
 					&vswitchd.Port{UUID: "p0-port-uuid", Name: uplinkPort, Interfaces: []string{"p0-iface-uuid"}},
 					&vswitchd.Interface{UUID: "p0-iface-uuid", Name: uplinkPort, Type: "system"},
@@ -1189,6 +1190,7 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0`
 
 		ovsClient, ovsCleanup := newTestOVSClient()
 		defer ovsCleanup.Cleanup()
+		Expect(ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{"system-id": systemID})).To(Succeed())
 
 		// Make Management port
 		hostSubnets := ovntest.MustParseIPNets(nodeSubnet)

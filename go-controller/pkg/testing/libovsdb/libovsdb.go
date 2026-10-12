@@ -268,7 +268,7 @@ func newSBServer(sockPath string, data []TestData, ignoreConstraints bool) (*Tes
 		return nil, err
 	}
 	schema := sbdb.Schema()
-	return newOVSDBServer(sockPath, dbModel, schema, data, ignoreConstraints)
+	return NewOVSDBTestServer(sockPath, dbModel, schema, data, ignoreConstraints)
 }
 
 func newNBServer(sockPath string, data []TestData, ignoreConstraints bool) (*TestOvsdbServer, error) {
@@ -277,7 +277,7 @@ func newNBServer(sockPath string, data []TestData, ignoreConstraints bool) (*Tes
 		return nil, err
 	}
 	schema := nbdb.Schema()
-	return newOVSDBServer(sockPath, dbModel, schema, data, ignoreConstraints)
+	return NewOVSDBTestServer(sockPath, dbModel, schema, data, ignoreConstraints)
 }
 
 func newOVSServer(sockPath string, data []TestData, ignoreConstraints bool) (*TestOvsdbServer, error) {
@@ -286,7 +286,7 @@ func newOVSServer(sockPath string, data []TestData, ignoreConstraints bool) (*Te
 		return nil, err
 	}
 	schema := vswitchd.Schema()
-	return newOVSDBServer(sockPath, dbModel, schema, data, ignoreConstraints)
+	return NewOVSDBTestServer(sockPath, dbModel, schema, data, ignoreConstraints)
 }
 
 func newOVSClient(sockPath string, testCtx *Context) (libovsdbclient.Client, error) {
@@ -390,7 +390,8 @@ type TestOvsdbServer struct {
 	dbMod model.DatabaseModel
 }
 
-func newOVSDBServer(sockPath string, dbModel model.ClientDBModel, schema ovsdb.DatabaseSchema, data []TestData, ignoreConstraints bool) (*TestOvsdbServer, error) {
+// NewOVSDBTestServer starts an in-memory server using the supplied OVSDB schema and model.
+func NewOVSDBTestServer(sockPath string, dbModel model.ClientDBModel, schema ovsdb.DatabaseSchema, data []TestData, ignoreConstraints bool) (*TestOvsdbServer, error) {
 	serverDBModel, err := serverdb.FullDatabaseModel()
 	if err != nil {
 		return nil, err

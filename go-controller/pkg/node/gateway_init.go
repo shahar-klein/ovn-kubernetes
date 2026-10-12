@@ -578,28 +578,22 @@ func CleanupClusterNode(ctx context.Context, name string) error {
 		}
 	}
 
-	var err error
+	var cleanupErrs []error
 	if config.Gateway.Mode == config.GatewayModeLocal || config.Gateway.Mode == config.GatewayModeShared {
 		if ovsClient != nil {
-			if localErr := cleanupLocalnetGateway(ovsClient, types.LocalNetworkName); localErr != nil {
-				klog.Errorf("Failed to cleanup Localnet Gateway, error: %v", localErr)
-				err = localErr
+			if err := cleanupLocalnetGateway(ovsClient, types.LocalNetworkName); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to clean up localnet gateway: %w", err))
 			}
 		}
-		// cleanupSharedGateway handles both the OVS-side (no-op when ovsClient
-		// is nil) and the host-side nftables chains.
-		if sharedErr := cleanupSharedGateway(ctx, ovsClient); sharedErr != nil {
-			klog.Errorf("Failed to cleanup Gateway, error: %v", sharedErr)
-			err = sharedErr
+		if err := cleanupSharedGateway(ctx, ovsClient); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to clean up shared gateway: %w", err))
 		}
 	}
 
-	// Only strip ovn-bridge-mappings once gateway cleanup has fully
-	// succeeded — otherwise we leave bridges/flows behind without the
-	// external_ids that would let a retry re-attach them.
-	if err == nil && ovsClient != nil && (config.IsModeDPU() || config.IsModeFull()) {
-		if err := ovsops.RemoveOpenvSwitchExternalIDs(ovsClient, util.OvnExternalIDKey("ovn-bridge-mappings")); err != nil {
-			klog.Errorf("Failed to delete ovn-bridge-mappings: %v", err)
+	// Keep the mappings on failure so a cleanup retry can find the bridges.
+	if len(cleanupErrs) == 0 && ovsClient != nil && (config.IsModeDPU() || config.IsModeFull()) {
+		if err := clearGatewayBridgeMappings(ovsClient); err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to clear %s: %w", util.OvnExternalIDKey("ovn-bridge-mappings"), err))
 		}
 	}
 
@@ -611,7 +605,17 @@ func CleanupClusterNode(ctx context.Context, name string) error {
 		nodenft.CleanupNFTables()
 	}
 
-	return nil
+	return errors.Join(cleanupErrs...)
+}
+
+func clearGatewayBridgeMappings(ovsClient libovsdbclient.Client) error {
+	key := util.OvnExternalIDKey("ovn-bridge-mappings")
+	if config.Default.OvnChassisName == "" {
+		return ovsops.RemoveOpenvSwitchExternalIDs(ovsClient, key)
+	}
+	// A named ovn-controller may still be running. An empty value prevents
+	// it from falling back to the unnamed instance's bridge mappings.
+	return ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{key: ""})
 }
 
 func (nc *DefaultNodeNetworkController) updateGatewayMAC(link netlink.Link) error {

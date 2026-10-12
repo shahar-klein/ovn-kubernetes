@@ -1408,7 +1408,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		var ovsErr error
 		ovsClient, ovsCleanup, ovsErr = libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
 			OVSData: []libovsdbtest.TestData{
-				&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"breth0-uuid"}},
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", ExternalIDs: map[string]string{"system-id": "cb9ec8fa-b409-4ef3-9f42-d9283c47aac6"}, Bridges: []string{"breth0-uuid"}},
 				&vswitchd.Bridge{
 					UUID:  "breth0-uuid",
 					Name:  "breth0",

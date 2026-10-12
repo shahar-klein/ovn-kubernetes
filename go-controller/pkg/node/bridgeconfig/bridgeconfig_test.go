@@ -249,7 +249,7 @@ func newDPUUnmanagedBridgeHarness(t *testing.T, bridgeName string, bridgeExterna
 		)
 	}
 	ovsData = append(ovsData,
-		&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+		&vswitchd.OpenvSwitch{UUID: "root-ovs", ExternalIDs: map[string]string{"system-id": "legacy"}, Bridges: []string{bridgeUUID}},
 		&vswitchd.Bridge{
 			UUID:        bridgeUUID,
 			Name:        bridgeName,
@@ -463,5 +463,51 @@ func TestNewUnmanagedBridgeConfigurationResolvesDPUHostVFRepresentor(t *testing.
 		"the VF representor whose peer MAC matches must be selected as the gateway representor")
 	g.Expect(bridge.GetStaticFDBPort()).To(gomega.Equal("pf0vf7"),
 		"the static FDB entry must be pinned to the matching VF representor")
+	g.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc())
+}
+
+// Resolving the representor only identifies topology; it does not authorize
+// this instance to reconfigure the bridge that happens to contain that port.
+func TestAcceleratedGatewayRejectsForeignBridge(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.Default.OvnChassisName = "blue"
+	config.Gateway.GatewayAcceleratedInterface = "pf0vf1"
+
+	ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{OVSData: []libovsdbtest.TestData{
+		&vswitchd.OpenvSwitch{UUID: "root-ovs", ExternalIDs: map[string]string{"system-id": "legacy"}, Bridges: []string{"gateway-uuid"}},
+		&vswitchd.Bridge{UUID: "gateway-uuid", Name: "br-ex", Ports: []string{"rep-uuid"}, ExternalIDs: map[string]string{ovntypes.GatewayBridgeOwnerExternalID: "red"}},
+		&vswitchd.Port{UUID: "rep-uuid", Name: "pf0vf1_rep"},
+	}})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(cleanup.Cleanup)
+
+	fsOps := utilmocks.NewFileSystemOps(t)
+	origFSOps := util.GetFileSystemOps()
+	util.SetFileSystemOps(fsOps)
+	t.Cleanup(func() { util.SetFileSystemOps(origFSOps) })
+	fsOps.On("Readlink", "/sys/class/net/pf0vf1/device").Return("../../0000:00:00.1", nil)
+	sriovOps := utilmocks.NewSriovnetOps(t)
+	origSriovOps := util.GetSriovnetOps()
+	util.SetSriovnetOpsInst(sriovOps)
+	t.Cleanup(func() { util.SetSriovnetOpsInst(origSriovOps) })
+	sriovOps.On("GetUplinkRepresentor", "0000:00:00.1").Return("pf0", nil)
+	sriovOps.On("GetVfIndexByPciAddress", "0000:00:00.1").Return(1, nil)
+	sriovOps.On("GetVfRepresentor", "pf0", 1).Return("pf0vf1_rep", nil)
+
+	// No gateway link lookup or command should run after ownership rejection.
+	origNetLinkOps := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(utilmocks.NewNetLinkOps(t))
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
+	fexec := ovntest.NewFakeExec()
+	g.Expect(util.SetExec(fexec)).To(gomega.Succeed())
+	t.Cleanup(util.ResetRunner)
+	bridge, err := NewBridgeConfiguration(ovsClient, "pf0vf1", "node-a", "physnet", nil, nil, false, nil)
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(`owned by chassis "red"`)))
+	g.Expect(bridge).To(gomega.BeNil())
+	root, err := ovsops.GetOpenvSwitch(ovsClient)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(root.ExternalIDs).To(gomega.Equal(map[string]string{"system-id": "legacy"}))
 	g.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc())
 }
