@@ -1913,6 +1913,60 @@ func newNodePortWatcher(
 
 func cleanupSharedGateway(ovsClient libovsdbclient.Client) error {
 	if (config.IsModeDPU() || config.IsModeFull()) && ovsClient != nil {
+		ovs, err := ovsops.GetOpenvSwitch(ovsClient)
+		if err != nil {
+			if errors.Is(err, libovsdbclient.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("failed to get Open_vSwitch row: %w", err)
+		}
+		// Read this instance's mappings using its chassis-scoped key.
+		// The unnamed instance uses the legacy ovn-bridge-mappings key.
+		mappings := ovs.ExternalIDs[util.OvnExternalIDKey("ovn-bridge-mappings")]
+
+		// Restrict patch-port cleanup to this integration bridge and validated
+		// gateway bridges, including the main gateway, extra egress gateway,
+		// and owned UDN Uplink gateways.
+		ownedBridges := sets.New(util.GetOVSIntegrationBridgeName())
+
+		// Remember the main physnet gateway bridge so its flows can be reset
+		// to NORMAL after removing the patch ports.
+		bridgeName := ""
+		for _, mapping := range strings.Split(mappings, ",") {
+			parts := strings.SplitN(mapping, ":", 2)
+			if len(parts) != 2 || parts[1] == "" {
+				continue
+			}
+			if parts[0] != types.PhysicalNetworkName && parts[0] != types.PhysicalNetworkExGwName {
+				// Uplink gateways use network-specific mappings. Require their
+				// marker to distinguish them from externally managed localnet
+				// bridges, which this gateway cleanup does not own.
+				bridge, err := ovsops.GetBridge(ovsClient, parts[1])
+				if errors.Is(err, libovsdbclient.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if bridge.ExternalIDs[types.GatewayBridgeOwnerExternalID] == "" {
+					continue
+				}
+			}
+			if err := ovsops.CheckGatewayBridgeOwnership(ovsClient, parts[1], config.Default.OvnChassisName); err != nil {
+				if errors.Is(err, libovsdbclient.ErrNotFound) {
+					continue
+				}
+				return err
+			}
+			ownedBridges.Insert(parts[1])
+			if parts[0] == types.PhysicalNetworkName {
+				bridgeName = parts[1]
+			}
+		}
+
+		// A global ovn-localnet-port scan also finds other instances' ports.
+		// Restrict deletion to this integration bridge and validated gateways;
+		// ownership markers remain in place after cleanup and across restarts.
 		// NicToBridge() may be created before-hand, only delete the patch port here
 		ports, err := ovsops.FindOVSPortsWithPredicate(ovsClient, func(p *vswitchd.Port) bool {
 			_, ok := p.ExternalIDs["ovn-localnet-port"]
@@ -1929,36 +1983,14 @@ func cleanupSharedGateway(ovsClient libovsdbclient.Client) error {
 				}
 				return fmt.Errorf("failed to find bridge for port %s: %w", port.Name, err)
 			}
+			if !ownedBridges.Has(bridge.Name) {
+				continue
+			}
 			if err := ovsops.DeletePortWithInterfaces(ovsClient, bridge.Name, port.Name); err != nil {
 				return fmt.Errorf("failed to delete port %s: %w", port.Name, err)
 			}
 		}
 
-		// Get the OVS bridge name from ovn-bridge-mappings
-		ovs, err := ovsops.GetOpenvSwitch(ovsClient)
-		if err != nil {
-			if errors.Is(err, libovsdbclient.ErrNotFound) {
-				return nil
-			}
-			return fmt.Errorf("failed to get Open_vSwitch row: %w", err)
-		}
-		mappings := ovs.ExternalIDs[util.OvnExternalIDKey("ovn-bridge-mappings")]
-		if mappings == "" {
-			return nil
-		}
-
-		bridgeName := ""
-		for _, bridgeMapping := range strings.Split(mappings, ",") {
-			m := strings.SplitN(bridgeMapping, ":", 2)
-			if len(m) != 2 {
-				klog.Warningf("Ignoring malformed ovn-bridge-mappings entry %q", bridgeMapping)
-				continue
-			}
-			if network := m[0]; network == types.PhysicalNetworkName {
-				bridgeName = m[1]
-				break
-			}
-		}
 		if len(bridgeName) == 0 {
 			return nil
 		}

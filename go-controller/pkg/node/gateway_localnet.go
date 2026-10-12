@@ -112,6 +112,12 @@ func cleanupLocalnetGateway(ovsClient libovsdbclient.Client, physnet string) err
 		}
 		if physnet == m[0] {
 			bridgeName := m[1]
+			if err := ovsops.CheckGatewayBridgeOwnership(ovsClient, bridgeName, config.Default.OvnChassisName); err != nil {
+				if errors.Is(err, libovsdbclient.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
 			if err := ovsops.DeleteBridge(ovsClient, bridgeName); err != nil {
 				return fmt.Errorf("failed to delete bridge %s: %w", bridgeName, err)
 			}

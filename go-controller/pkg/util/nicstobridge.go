@@ -274,6 +274,16 @@ func setupDefaultFile() {
 // NicToBridge creates a OVS bridge for the 'iface' and also moves the IP
 // address and routes of 'iface' to OVS bridge.
 func NicToBridge(ovsClient libovsdbclient.Client, iface string) (string, error) {
+	return nicToBridge(ovsClient, iface, nil)
+}
+
+// NicToGatewayBridge establishes bridge ownership before moving NIC addresses
+// or routes. Generic NicToBridge callers do not claim OVN gateway ownership.
+func NicToGatewayBridge(ovsClient libovsdbclient.Client, iface, chassisName string) (string, error) {
+	return nicToBridge(ovsClient, iface, &chassisName)
+}
+
+func nicToBridge(ovsClient libovsdbclient.Client, iface string, chassisName *string) (string, error) {
 	ifaceLink, err := netLinkOps.LinkByName(iface)
 	if err != nil {
 		return "", err
@@ -281,7 +291,12 @@ func NicToBridge(ovsClient libovsdbclient.Client, iface string) (string, error) 
 
 	bridge := GetBridgeName(iface)
 	nicMAC := ifaceLink.Attrs().HardwareAddr.String()
-	if err := ovsops.CreateOrUpdateNicBridge(ovsClient, bridge, iface, nicMAC); err != nil {
+	if chassisName == nil {
+		err = ovsops.CreateOrUpdateNicBridge(ovsClient, bridge, iface, nicMAC)
+	} else {
+		err = ovsops.CreateOrUpdateGatewayNicBridge(ovsClient, bridge, iface, nicMAC, *chassisName)
+	}
+	if err != nil {
 		klog.Errorf("Failed to create OVS bridge %q: %v", bridge, err)
 		return "", err
 	}

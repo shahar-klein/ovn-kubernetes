@@ -211,6 +211,14 @@ func NewBridgeConfiguration(ovsClient libovsdbclient.Client, intfName, nodeName,
 		if err != nil {
 			return nil, fmt.Errorf("failed to find bridge that has port %s: %w", intfRep, err)
 		}
+		// Before continuing, check ownership of the bridge containing this VF/SF
+		// representor. If this instance already owns the bridge, continue. Otherwise,
+		// validate the existing configuration and claim the bridge for this instance.
+		// Return an error if another instance owns the bridge or has an
+		// ovn-bridge-mappings entry that lists it.
+		if err := ovsops.ClaimGatewayBridge(ovsClient, bridge.Name, config.Default.OvnChassisName); err != nil {
+			return nil, err
+		}
 		link, err := util.GetNetLinkOps().LinkByName(gwIntf)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get netdevice link for %s: %w", gwIntf, err)
@@ -236,7 +244,7 @@ func NewBridgeConfiguration(ovsClient libovsdbclient.Client, intfName, nodeName,
 				}
 				// This is not a OVS bridge. We need to create a OVS bridge
 				// and add cluster.GatewayIntf as a port of that bridge.
-				bridgeName, err := util.NicToBridge(ovsClient, intfName)
+				bridgeName, err := util.NicToGatewayBridge(ovsClient, intfName, config.Default.OvnChassisName)
 				if err != nil {
 					return nil, fmt.Errorf("nicToBridge failed for %s: %w", intfName, err)
 				}
@@ -258,6 +266,9 @@ func NewBridgeConfiguration(ovsClient libovsdbclient.Client, intfName, nodeName,
 				gwIntf = bridgeName
 			} else {
 				// gateway interface is an OVS bridge
+				if err := ovsops.ClaimGatewayBridge(ovsClient, intfName, config.Default.OvnChassisName); err != nil {
+					return nil, err
+				}
 				uplinkName, err := getIntfName(ovsClient, intfName)
 				if err != nil {
 					if config.Gateway.Mode == config.GatewayModeLocal && config.Gateway.AllowNoUplink {
@@ -273,6 +284,9 @@ func NewBridgeConfiguration(ovsClient libovsdbclient.Client, intfName, nodeName,
 			}
 		} else {
 			// This is an OVS bridge's internal port
+			if err := ovsops.ClaimGatewayBridge(ovsClient, bridge.Name, config.Default.OvnChassisName); err != nil {
+				return nil, err
+			}
 			uplinkName, err := util.GetNicName(ovsClient, bridge.Name)
 			if err != nil {
 				return nil, fmt.Errorf("failed to find nic name for bridge %s: %w", bridge.Name, err)
@@ -370,6 +384,11 @@ func NewUnmanagedBridgeConfiguration(ovsClient libovsdbclient.Client, bridgeName
 	uplinkName, err := getIntfName(ovsClient, bridgeName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find uplink interface for OVS bridge %s: %w", bridgeName, err)
+	}
+	// Externally provisioned Uplink bridges need the same ownership check as
+	// the default gateway before installing mappings or programming flows.
+	if err := ovsops.ClaimGatewayBridge(ovsClient, bridgeName, config.Default.OvnChassisName); err != nil {
+		return nil, err
 	}
 	interfaceID, err := bridgedGatewayNodeSetup(ovsClient, nodeName, bridgeName, physicalNetworkName)
 	if err != nil {
