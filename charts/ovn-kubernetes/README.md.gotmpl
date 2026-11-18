@@ -89,6 +89,32 @@ be looked up, also set `global.corednsClusterIP` to its cluster IP.
 See [README-deployment.md](README-deployment.md) for the full list of
 configurable values, including subcharts.
 
+## Shared OVS instances
+
+The `ovnkube-single-node-zone` subchart accepts optional instance settings:
+
+```yaml
+ovnkube-single-node-zone:
+  ovnInstanceID: dpf
+  ovnBridgeName: br-dpf
+  ctZoneRange: "32768-65535"
+  ovnVtepIface: ens1
+```
+
+`ovnInstanceID` derives a chassis name from the sanitized instance ID and node
+name, and defaults the integration bridge to `br-<instance-id>`.
+`ovnBridgeName` overrides that default; bridge names must contain 1–15 ASCII
+letters, digits, `_`, `.`, or `-`, and cannot be `.` or `..`.
+Assign distinct bridges and non-overlapping conntrack zone ranges to stacks
+sharing OVS. `ctZoneRange` is an optional decimal `min-max` range within 1–65535.
+`ovnVtepIface` optionally selects the interface used to discover the IPv4 or
+IPv6 encapsulation address when `OVN_ENCAP_IP` is unset.
+
+The startup script derives the database directory automatically as
+`/etc/ovn/<chassis-name>`. Readiness probes use `/var/run/ovn/<chassis-name>`,
+including the OVS `host-k8s-nodename` override when present. Empty instance
+settings preserve the default instance's directories and readiness commands.
+
 # Maintenance Scripts
 
 ## CRD Synchronization

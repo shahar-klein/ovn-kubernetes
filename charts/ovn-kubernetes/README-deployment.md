@@ -1407,6 +1407,15 @@ null
 			<td></td>
 		</tr>
 		<tr>
+			<td>ovnkube-single-node-zone.ctZoneRange</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Conntrack zone range as decimal min-max (1 <= min <= max <= 65535). Required when ovnInstanceID is set. Assign disjoint ranges to instances that share OVS.</td>
+		</tr>
+		<tr>
 			<td>ovnkube-single-node-zone.mgmtPortVFResourceName</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -1458,6 +1467,33 @@ null
 </pre>
 </td>
 			<td></td>
+		</tr>
+		<tr>
+			<td>ovnkube-single-node-zone.ovnBridgeName</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Integration bridge override: 1-15 ASCII letters, digits, '_', '.', or '-'; not '.' or '..'.</td>
+		</tr>
+		<tr>
+			<td>ovnkube-single-node-zone.ovnInstanceID</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>OVN instance ID; also defaults the integration bridge to br-<instance-id>.</td>
+		</tr>
+		<tr>
+			<td>ovnkube-single-node-zone.ovnVtepIface</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Interface used to derive OVN_ENCAP_IP when it is unset (IPv4 or IPv6).</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZone.logging.level</td>
