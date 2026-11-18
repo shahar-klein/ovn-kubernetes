@@ -1014,6 +1014,22 @@
           "type": "boolean",
           "description": "add ACLs on every node switch that drop new connections sent directly to the management port IP, other than the EgressIP health check port"
         },
+        "ovnInstanceID": {
+          "type": "string",
+          "description": "OVN instance ID; also defaults the integration bridge to br-<instance-id>."
+        },
+        "ovnBridgeName": {
+          "type": "string",
+          "description": "Integration bridge override: 1-15 ASCII letters, digits, '_', '.', or '-'; not '.' or '..'."
+        },
+        "ctZoneRange": {
+          "type": "string",
+          "description": "Conntrack zone range as decimal min-max (1 <= min <= max <= 65535). Required when ovnInstanceID is set. Assign disjoint ranges to instances that share OVS."
+        },
+        "ovnVtepIface": {
+          "type": "string",
+          "description": "Interface used to derive OVN_ENCAP_IP when it is unset (IPv4 or IPv6)."
+        },
         "nodeMgmtPortNetdev": {
           "type": "string"
         },
