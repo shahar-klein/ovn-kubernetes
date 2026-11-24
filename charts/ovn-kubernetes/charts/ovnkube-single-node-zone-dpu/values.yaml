@@ -9,6 +9,9 @@
 execInVrf: ""
 # -- OVS datapath type used on the DPU, e.g. netdev
 ovnDatapathType: ""
+# -- Conntrack zone range allocated by ovn-controller (decimal min-max within 1-65535).
+# On shared OVS, reserve a separate range for each stack and exclude all gateway zones.
+ctZoneRange: ""
 
 spiffeDerivedK8sToken:
   # -- read the K8s token from a file injected by DSX instead of the

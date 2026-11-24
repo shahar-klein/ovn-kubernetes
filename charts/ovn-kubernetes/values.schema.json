@@ -119,6 +119,10 @@
           "type": "string",
           "description": "host ports excluded from conntrack marking, e.g. \"6081/udp\""
         },
+        "conntrackZone": {
+          "type": "integer",
+          "description": "Base conntrack zone for OVN-Kubernetes gateway OpenFlow rules (OVN_KUBERNETES_CONNTRACK_ZONE). Separate from ovn-controller allocation via ctZoneRange."
+        },
         "dockerConfigSecret": {
           "type": "object",
           "properties": {
@@ -1077,6 +1081,10 @@
         "ovnDatapathType": {
           "type": "string",
           "description": "OVS datapath type used on the DPU, e.g. netdev"
+        },
+        "ctZoneRange": {
+          "type": "string",
+          "description": "Conntrack zone range allocated by ovn-controller (decimal min-max within 1-65535). On shared OVS, reserve a separate range for each stack and exclude all gateway zones."
         },
         "spiffeDerivedK8sToken": {
           "type": "object",
