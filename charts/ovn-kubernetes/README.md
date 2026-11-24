@@ -106,13 +106,26 @@ configurable values, including subcharts.
 
 ## Shared OVS instances
 
-The `ovnkube-single-node-zone` subchart accepts optional instance settings:
+When DPU-mode and full-mode stacks share OVS, assign each controller its own
+conntrack allocation range and keep both ranges outside the gateway zones of
+both stacks. This example reserves zones 1–5000 for the DPU-mode release.
 
 ```yaml
+global:
+  conntrackZone: 64000
+ovnkube-single-node-zone-dpu:
+  ctZoneRange: "1-5000"
+```
+
+The full-mode release uses zones 5001–10000 and its own gateway base.
+
+```yaml
+global:
+  conntrackZone: 64010
 ovnkube-single-node-zone:
   ovnInstanceID: dpf
   ovnBridgeName: br-dpf
-  ctZoneRange: "32768-65535"
+  ctZoneRange: "5001-10000"
   ovnVtepIface: ens1
 ```
 
@@ -120,8 +133,9 @@ ovnkube-single-node-zone:
 name, and defaults the integration bridge to `br-<instance-id>`.
 `ovnBridgeName` overrides that default; bridge names must contain 1–15 ASCII
 letters, digits, `_`, `.`, or `-`, and cannot be `.` or `..`.
-Assign distinct bridges and non-overlapping conntrack zone ranges to stacks
-sharing OVS. `ctZoneRange` is an optional decimal `min-max` range within 1–65535.
+Assign distinct bridges to stacks sharing OVS. Set `ctZoneRange` whenever
+`ovnInstanceID` is set. An unnamed instance may omit it when it has OVS to itself.
+Both subcharts accept a decimal `min-max` range within 1–65535.
 `ovnVtepIface` optionally selects the interface used to discover the IPv4 or
 IPv6 encapsulation address when `OVN_ENCAP_IP` is unset.
 
