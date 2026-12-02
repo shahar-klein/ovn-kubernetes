@@ -23,6 +23,10 @@ the ovn-controller probe checks OVS through explicit control sockets in
 /var/run/openvswitch, while the ovs-daemons probe uses daemon-name lookup.
 The OVN and OVS directory overrides are independent.
 .PP
+\fBvalidate-ct-zone-range [--conntrack-zone <base>] <min-max>\fR
+Check that the OVN allocation range excludes the six gateway conntrack zones
+starting at the base (default 64000). Exit with an error for invalid or overlapping ranges.
+.PP
 \fBhelp\fR, \fBh\fR
 Shows a list of commands or help for one command.
 
