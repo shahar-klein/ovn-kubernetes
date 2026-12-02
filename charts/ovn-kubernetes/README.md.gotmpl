@@ -91,23 +91,84 @@ configurable values, including subcharts.
 
 ## Shared OVS instances
 
-When DPU-mode and full-mode stacks share OVS, assign each controller its own
-conntrack allocation range and keep both ranges outside the gateway zones of
-both stacks. Each stack reserves six gateway zones starting at
-`global.conntrackZone` and rejects an allocation range that overlaps its own
-gateway block. This example reserves zones 1–5000 for the DPU-mode release.
+When multiple OVN-Kubernetes instances share an OVS database, the only
+supported configuration is one DPU-mode instance and one full-mode instance.
+
+In-place upgrades must preserve both the OVN instance ID (`ovnInstanceID`) and
+the effective integration bridge name. Changing, adding, or removing the
+instance ID is unsupported. For both named and unnamed instances, changing the
+integration bridge is also unsupported, including removing an `ovnBridgeName`
+override when that would select a different bridge.
+
+To add a named full-mode instance for the DPU cluster alongside an existing
+DPU-mode instance on the same OVS database, use the following upgrade order.
+
+1. Use different `global.namespace` values for the DPU-mode and full-mode
+   releases.
+2. Plan the bridges and conntrack zones for both releases. Assign separate
+   integration bridges to the two stacks. Their gateway interfaces must also
+   resolve to separate OVS bridges. Each stack uses a controller
+   allocation range (`ctZoneRange`) and six consecutive gateway zones starting
+   at `global.conntrackZone`. All four ranges must be disjoint. Each stack
+   checks its allocation range against its own gateway block.
+3. Upgrade the existing DPU-mode release first, using its assigned conntrack
+   zones. During startup, the upgraded stack restores the native Linux name of
+   any DPU management-port representor previously renamed to `ovn-k8s-mp0`.
+   Before proceeding, verify on each affected DPU that
+   `ovs-vsctl port-to-br <native-representor>` returns the DPU stack's
+   integration bridge.
+4. Install the named full-mode release with network segmentation and EVPN
+   disabled. Set both flags in that release's Helm values as shown below.
+
+Before adding a second instance, administrators must check each stack's
+bridge mappings against the other stack's gateway bridges. Inspect
+`ovn-bridge-mappings` for the unnamed instance and
+`ovn-bridge-mappings-<chassis>` for the named instance. Include entries set
+directly in OVS and those generated from `ngn-localnet-bridge-mappings` or
+`ngn-localnet-bridge-mappings-<chassis>` by the downstream localnet controller.
+
+For example, if the DPU-mode stack owns `br-ex`, adding `tenant:br-ex` to the
+named full-mode stack's mappings creates a conflict. OVS can accept the write.
+When the DPU-mode stack next validates `br-ex` during gateway setup or cleanup,
+`ovnkube-node` reports the bridge and the conflicting mapping key, even if no
+patch ports were created for that entry. Correct the entry and its provisioning
+source, if any, then retry the failed operation.
+
+EgressIP is unsupported in DPU mode. Keep `global.enableEgressIp` set to
+`false` in the DPU-mode release.
+
+Hybrid overlay is unsupported when two OVN instances share OVS. Set
+`global.enableHybridOverlay` to `false` in both releases.
+
+Named OVN instances do not support packet sampling diagnostics with
+`ovnkube-observ`.
+
+If you manually configure custom gateway SNAT rules for a named instance,
+clear them by setting the OVS external ID `custom-gwsnat-rules-<chassis>`
+to an empty string (`""`). Deleting the key can leave the last applied rules
+in effect.
+
+In this example, the DPU-mode release uses zones 1–5000 for controller
+allocations and 64000–64005 for its gateway.
 
 ```yaml
 global:
+  namespace: ovn-kubernetes
+  enableHybridOverlay: false
   conntrackZone: 64000
 ovnkube-single-node-zone-dpu:
   ctZoneRange: "1-5000"
 ```
 
-The full-mode release uses zones 5001–10000 and its own gateway base.
+The full-mode release uses zones 5001–10000 for controller allocations and
+64010–64015 for its gateway.
 
 ```yaml
 global:
+  namespace: ovn-kubernetes-full
+  enableHybridOverlay: false
+  enableNetworkSegmentation: false
+  enableEVPN: false
   conntrackZone: 64010
 ovnkube-single-node-zone:
   ovnInstanceID: dpf
@@ -120,8 +181,8 @@ ovnkube-single-node-zone:
 name, and defaults the integration bridge to `br-<instance-id>`.
 `ovnBridgeName` overrides that default; bridge names must contain 1–15 ASCII
 letters, digits, `_`, `.`, or `-`, and cannot be `.` or `..`.
-Assign distinct bridges to stacks sharing OVS. Set `ctZoneRange` whenever
-`ovnInstanceID` is set. An unnamed instance may omit it when it has OVS to itself.
+Set `ctZoneRange` whenever `ovnInstanceID` is set. An unnamed instance may
+omit it when it has OVS to itself.
 Both subcharts accept a decimal `min-max` range within 1–65535.
 `ovnVtepIface` optionally selects the interface used to discover the IPv4 or
 IPv6 encapsulation address when `OVN_ENCAP_IP` is unset.
