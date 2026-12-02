@@ -106,7 +106,7 @@ fi
 # OVN_METRICS_WORKER_PORT - metrics port which will be exposed by ovnkube-node (default 9410)
 # OVN_METRICS_BIND_PORT - port for the OVN metrics server to serve on (default 9410)
 # OVN_METRICS_EXPORTER_PORT - ovs-metrics exporter port (default 9310)
-# OVN_KUBERNETES_CONNTRACK_ZONE - Conntrack zone number used for openflow rules (default 64000)
+# OVN_KUBERNETES_CONNTRACK_ZONE - base of the six gateway conntrack zones (default 64000)
 # OVN_NORTHD_BACKOFF_INTERVAL - ovn northd backoff interval in ms (default 300)
 # OVN_ENABLE_SVC_TEMPLATE_SUPPORT - enable svc template support
 # OVN_ENABLE_DNSNAMERESOLVER - enable dns name resolver support
@@ -488,7 +488,6 @@ ovnkube_metrics_scale_enable=${OVNKUBE_METRICS_SCALE_ENABLE:-false}
 ovn_encap_ip=${OVN_ENCAP_IP:-}
 # OVN_VTEP_IFACE - interface to derive OVN_ENCAP_IP from when OVN_ENCAP_IP is not set
 ovn_vtep_iface=${OVN_VTEP_IFACE:-}
-# OVN_KUBERNETES_CONNTRACK_ZONE - conntrack zone number used for openflow rules (default 64000)
 ovn_conntrack_zone=${OVN_KUBERNETES_CONNTRACK_ZONE:-64000}
 
 ovn_ex_gw_network_interface=${OVN_EX_GW_NETWORK_INTERFACE:-}
@@ -664,7 +663,7 @@ if [[ -n "${ovn_chassis_name}" ]]; then
 fi
 export OVN_RUNDIR OVN_LOGDIR OVN_ETCDIR OVN_DBDIR OVS_RUNDIR OVS_LOGDIR
 
-ovn_instance_opts=""
+ovn_instance_opts="--conntrack-zone=${ovn_conntrack_zone}"
 ovn_instance_opts+=" --nb-db-location=${OVN_DBDIR}/ovnnb_db.db"
 ovn_instance_opts+=" --sb-db-location=${OVN_DBDIR}/ovnsb_db.db"
 if [[ -n "${ovn_chassis_name}" ]]; then
@@ -2182,12 +2181,6 @@ ovnkube-controller-with-node() {
   fi
   echo "ctinv_flows_disable_flag=${ctinv_flows_disable_flag}"
 
-  ovn_conntrack_zone_flag=
-  if [[ ${ovn_conntrack_zone} != "" ]]; then
-     ovn_conntrack_zone_flag="--conntrack-zone=${ovn_conntrack_zone}"
-  fi
-  echo "ovn_conntrack_zone_flag: ${ovn_conntrack_zone_flag}"
-
   custom_gwsnat_rules_opts=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
     custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key custom-gwsnat-rules) | tr -d \")
@@ -2356,7 +2349,6 @@ ovnkube-controller-with-node() {
     ${netflow_targets} \
     ${ofctrl_wait_before_clear} \
     ${ovn_acl_logging_rate_limit_flag} \
-    ${ovn_conntrack_zone_flag} \
     ${ovn_enable_svc_template_support_flag} \
     ${ovn_observ_enable_flag} \
     ${ovn_encap_ip_flag} \
@@ -2787,6 +2779,9 @@ ovn-controller() {
     echo "OVN_CT_ZONE_RANGE is required for ovn-controller when OVN_INSTANCE_ID is set" >&2
     exit 1
   fi
+  if [[ -n "${ovn_ct_zone_range}" ]]; then
+    ovn-kube-util validate-ct-zone-range --conntrack-zone="${ovn_conntrack_zone}" -- "${ovn_ct_zone_range}" || exit 1
+  fi
   trap 'stop_ovn_controller; exit $?' TERM
   check_ovn_daemonset_version "1.4.0"
   rm -f ${OVN_RUNDIR}/ovn-controller.pid
@@ -3195,12 +3190,6 @@ ovn-node() {
   fi
   echo "ovnkube_node_certs_flags=${ovnkube_node_certs_flags}"
 
-  ovn_conntrack_zone_flag=
-  if [[ ${ovn_conntrack_zone} != "" ]]; then
-     ovn_conntrack_zone_flag="--conntrack-zone=${ovn_conntrack_zone}"
-  fi
-  echo "ovn_conntrack_zone_flag=${ovn_conntrack_zone_flag}"
-
   custom_gwsnat_rules_opts=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
     custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key custom-gwsnat-rules) | tr -d \")
@@ -3333,7 +3322,6 @@ ovn-node() {
         ${ovn_encap_port_flag} \
         ${ovn_instance_opts} \
         ${OVN_NODE_PORT} \
-        ${ovn_conntrack_zone_flag} \
         ${ovnkube_enable_multi_external_gateway_flag} \
         --logfile "${ovnkube_logfile:-${ovnkubelogdir}/ovnkube.log}" \
         ${ovnkube_metrics_tls_opts} \

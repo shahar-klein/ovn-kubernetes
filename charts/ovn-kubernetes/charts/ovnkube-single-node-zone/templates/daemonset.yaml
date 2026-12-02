@@ -693,6 +693,8 @@ spec:
           value: {{ default "" .Values.ovnBridgeName | quote }}
         - name: OVN_CT_ZONE_RANGE
           value: {{ default "" .Values.ctZoneRange | quote }}
+        - name: OVN_KUBERNETES_CONNTRACK_ZONE
+          value: {{ .Values.global.conntrackZone | quote }}
         - name: OVN_DAEMONSET_VERSION
           value: "1.4.0"
         - name: OVN_LOGLEVEL_CONTROLLER

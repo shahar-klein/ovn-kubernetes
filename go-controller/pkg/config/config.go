@@ -3094,7 +3094,7 @@ func completeDefaultConfig(allSubnets *ConfigSubnets) error {
 	Default.HostMasqConntrackZone = Default.ConntrackZone + 1
 	Default.OVNMasqConntrackZone = Default.ConntrackZone + 2
 	Default.HostNodePortConntrackZone = Default.ConntrackZone + 3
-	Default.ReassemblyConntrackZone = Default.ConntrackZone + 5
+	Default.ReassemblyConntrackZone = Default.ConntrackZone + reassemblyConntrackZoneOffset
 
 	// Resolve here rather than at package init so that the fallback picks up
 	// --ovn-config-namespace, which is only merged into Kubernetes by

@@ -37,6 +37,7 @@ func main() {
 		&app.NicsToBridgeCommand,
 		&app.BridgesToNicCommand,
 		&app.ReadinessProbeCommand,
+		&app.ValidateCTZoneRangeCommand,
 		&app.OvsExporterCommand,
 	}
 

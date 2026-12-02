@@ -108,7 +108,9 @@ configurable values, including subcharts.
 
 When DPU-mode and full-mode stacks share OVS, assign each controller its own
 conntrack allocation range and keep both ranges outside the gateway zones of
-both stacks. This example reserves zones 1–5000 for the DPU-mode release.
+both stacks. Each stack reserves six gateway zones starting at
+`global.conntrackZone` and rejects an allocation range that overlaps its own
+gateway block. This example reserves zones 1–5000 for the DPU-mode release.
 
 ```yaml
 global:
