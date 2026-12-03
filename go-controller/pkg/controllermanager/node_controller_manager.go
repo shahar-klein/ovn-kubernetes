@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -805,6 +806,22 @@ func (ncm *NodeControllerManager) addEgressIPARPBlockRules(egressIPs []string) e
 	return nil
 }
 
+func isManagementPortInterface(iface *vswitchd.Interface) bool {
+	if iface.Name == ovntypes.K8sMgmtIntfName || iface.Name == ovntypes.K8sMgmtIntfName+"_0" {
+		return true
+	}
+	if iface.Type != "internal" {
+		// A management representor can keep its native device name.
+		return iface.ExternalIDs[ovntypes.OvnManagementPortNameExternalID] != ""
+	}
+	id, ok := strings.CutPrefix(iface.Name, ovntypes.K8sMgmtIntfNamePrefix)
+	if !ok {
+		return false
+	}
+	networkID, err := strconv.ParseUint(id, 10, 32)
+	return err == nil && iface.Name == util.GetNetworkScopedK8sMgmtHostIntfName(uint(networkID))
+}
+
 // checkForStaleOVSInternalPorts removes interfaces with ofport=-1 only from
 // this instance's integration bridge, preserving the management ports.
 func (ncm *NodeControllerManager) checkForStaleOVSInternalPorts() {
@@ -850,7 +867,7 @@ func (ncm *NodeControllerManager) checkForStaleOVSInternalPorts() {
 
 	stalePorts := sets.New[string]()
 	for _, iface := range interfaces {
-		if iface.Name == ovntypes.K8sMgmtIntfName || iface.Name == ovntypes.K8sMgmtIntfName+"_0" {
+		if isManagementPortInterface(iface) {
 			klog.Errorf("Management port %s is missing. Perhaps the host rebooted "+
 				"or SR-IOV VFs were disabled on the host.", iface.Name)
 			continue

@@ -103,12 +103,13 @@ var _ = Describe("Healthcheck tests", func() {
 				data := []libovsdbtest.TestData{root}
 				var ownBridge *vswitchd.Bridge
 				preservedPorts := make(map[string]string)
-				addPort := func(bridge *vswitchd.Bridge, portName, ifaceName, ifaceType string, ofport *int) {
+				addPort := func(bridge *vswitchd.Bridge, portName, ifaceName, ifaceType string, ofport *int) *vswitchd.Interface {
 					port, iface := ovsPortAndInterface("port-"+portName+"-uuid", "iface-"+ifaceName+"-uuid", portName, nil)
 					iface.Name, iface.Type, iface.Ofport = ifaceName, ifaceType, ofport
 					bridge.Ports = append(bridge.Ports, port.UUID)
 					data = append(data, port, iface)
 					preservedPorts[portName] = ifaceName
+					return iface
 				}
 				for _, name := range []string{bridgeName, peerBridgeName, "br-gw-own", "br-gw-peer"} {
 					bridge := &vswitchd.Bridge{UUID: name + "-uuid", Name: name}
@@ -128,15 +129,20 @@ var _ = Describe("Healthcheck tests", func() {
 				addPort(ownBridge, "healthy-port", "healthy-port", "internal", &validOfport)
 				addPort(ownBridge, "pending-port", "pending-port", "internal", nil)
 				addPort(ownBridge, bridgeName, bridgeName, "internal", &failedOfport)
-				for _, name := range []string{types.K8sMgmtIntfName, types.K8sMgmtIntfName + "_0"} {
+				udnMgmtName := util.GetNetworkScopedK8sMgmtHostIntfName(42)
+				for _, name := range []string{types.K8sMgmtIntfName, types.K8sMgmtIntfName + "_0", udnMgmtName} {
 					addPort(ownBridge, name, name, "internal", &failedOfport)
 				}
+				udnRep := addPort(ownBridge, "pf0vf7", "pf0vf7", "", &failedOfport)
+				udnRep.ExternalIDs = map[string]string{types.OvnManagementPortNameExternalID: udnMgmtName}
+				lookalike := types.K8sMgmtIntfNamePrefix + "-old"
+				addPort(ownBridge, lookalike, lookalike, "internal", &failedOfport)
 				ovsClient, cleanup := newTestOVSClient(data)
 				DeferCleanup(cleanup.Cleanup)
 				ncm := &NodeControllerManager{ovsClient: ovsClient}
 				ncm.checkForStaleOVSInternalPorts()
 
-				for _, portName := range []string{"stale-internal", "stale-representor", "stale-port"} {
+				for _, portName := range []string{"stale-internal", "stale-representor", "stale-port", lookalike} {
 					ifaceName := preservedPorts[portName]
 					delete(preservedPorts, portName)
 					Eventually(func() bool {
