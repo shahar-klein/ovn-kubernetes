@@ -334,6 +334,25 @@ charts have no separate security policy.
 - Denial-of-service against the Kubernetes API server or etcd itself.
 - Social engineering or physical access to nodes.
 
+## Unsupported Features
+
+The following features are not supported in this distribution. The Helm chart
+leaves all of them off by default, and they must not be enabled in production
+deployments.
+
+| Feature | Helm value that keeps it off |
+|---|---|
+| EgressIP | `global.enableEgressIp: false` |
+| EgressService | `global.enableEgressService: false` |
+| Hybrid overlay | `global.enableHybridOverlay` is not set |
+| KubeVirt live migration | `global.disableKubevirtLiveMigration: true` |
+
+The code of these features is still part of the source tree because it is
+inherited from upstream OVN-Kubernetes. Keep code that also runs when these
+features are disabled in security scans of this repository. Findings that are
+reachable only when one of these features is enabled are out of scope. Report
+a problem in these features to upstream OVN-Kubernetes.
+
 ## Dependency Security
 
 The primary runtime language is Go (`go-controller/go.mod`, Go 1.26 toolchain)
