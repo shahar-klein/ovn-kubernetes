@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -81,6 +82,8 @@ type hostInterfaceDiscoverer interface {
 }
 
 type ovsBridgeResolver interface {
+	// IntegrationBridges lists the integration bridges reserved on this OVS.
+	IntegrationBridges() (sets.Set[string], error)
 	// Resolve finds the OVS bridge for a host interface in Full mode.
 	Resolve(hostInterfaceName string) (string, error)
 	// ResolveByHostFunction finds the OVS bridge holding the representor of
@@ -91,7 +94,7 @@ type ovsBridgeResolver interface {
 	// a match.
 	ResolveByHostFunction(details *uplinkv1alpha1.HostFunction, hostMAC net.HardwareAddr, nodeName string) (string, error)
 	// ResolveByHostMAC finds the OVS bridge by its host-side MAC in DPU mode.
-	ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string) (string, error)
+	ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string, integrationBridges sets.Set[string]) (string, error)
 	// BridgeUplink returns the physical uplink port attached to an OVS bridge.
 	BridgeUplink(bridgeName string) (string, error)
 }
@@ -212,35 +215,45 @@ func (c *Controller) Start() error {
 	if c.ovsClient != nil {
 		c.ovsEventsActive.Store(true)
 		c.registerOVSBridgeEventHandler()
+		// Catch bridge assignments that changed between initial sync and registration.
+		c.uplinkStateController.ReconcileAll()
 	}
 	klog.Infof("OVN-Kubernetes node Uplink controller started")
 	return nil
 }
 
-// registerOVSBridgeEventHandler re-runs discovery when an OVS bridge is added
-// or deleted: discovery has no other notification of OVSDB changes, and an
-// admin may delete or recreate an Uplink bridge at any time.
+// Rediscover when bridges appear or disappear (including after a reconnect),
+// or when an existing bridge becomes or ceases to be an integration bridge.
 func (c *Controller) registerOVSBridgeEventHandler() {
 	c.ovsClient.Cache().AddEventHandler(&libovsdbcache.EventHandlerFuncs{
 		AddFunc: func(table string, row libovsdbmodel.Model) {
-			c.handleOVSBridgeEvent(table, row)
+			c.handleOVSBridgeEvent(table, nil, row)
 		},
 		DeleteFunc: func(table string, row libovsdbmodel.Model) {
-			c.handleOVSBridgeEvent(table, row)
+			c.handleOVSBridgeEvent(table, row, nil)
 		},
+		UpdateFunc: c.handleOVSBridgeEvent,
 	})
 }
 
-// handleOVSBridgeEvent re-runs discovery for every UplinkState of this node
-// (the informer is filtered on spec.nodeName). Bridge additions and deletions
-// are rare admin actions, and a reconnecting OVSDB client that repopulates
-// its cache reports surviving bridges as additions only, so a bridge deleted
-// meanwhile is found by rediscovering everything rather than by matching names.
-func (c *Controller) handleOVSBridgeEvent(table string, row libovsdbmodel.Model) {
-	if table != vswitchd.BridgeTable || !c.ovsEventsActive.Load() {
+func (c *Controller) handleOVSBridgeEvent(table string, old, newRow libovsdbmodel.Model) {
+	if !c.ovsEventsActive.Load() {
 		return
 	}
-	if _, ok := row.(*vswitchd.Bridge); !ok {
+	switch table {
+	case vswitchd.BridgeTable:
+		if old != nil && newRow != nil {
+			return
+		}
+	case vswitchd.OpenvSwitchTable:
+		if old != nil && newRow != nil {
+			before := old.(*vswitchd.OpenvSwitch).ExternalIDs
+			after := newRow.(*vswitchd.OpenvSwitch).ExternalIDs
+			if integrationBridgeNames(before).Equal(integrationBridgeNames(after)) {
+				return
+			}
+		}
+	default:
 		return
 	}
 	c.uplinkStateController.ReconcileAll()
@@ -392,6 +405,10 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	}
 
 	defaultBridgeName, err := defaultGatewayBridgeName(node)
+	var integrationBridges sets.Set[string]
+	if err == nil {
+		integrationBridges, err = c.bridgeResolver.IntegrationBridges()
+	}
 	if err != nil {
 		return errors.Join(err, c.updateUplinkStateStatus(
 			state,
@@ -425,12 +442,12 @@ func (c *Controller) reconcileUplinkState(key string) error {
 				klog.Warningf("UplinkState %s: host function %s did not resolve an OVS bridge, "+
 					"falling back to the host MAC scan: %v",
 					state.Name, util.HostFunctionName(hostState.hostFunction.PFID, hostState.hostFunction.VFID), err)
-				bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName)
+				bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName, integrationBridges)
 			} else {
 				resolvedVia = "host function"
 			}
 		} else {
-			bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName)
+			bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName, integrationBridges)
 		}
 		if err != nil {
 			return errors.Join(err, c.updateUplinkStateStatus(
@@ -443,7 +460,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 				err.Error(),
 			))
 		}
-		if err := c.validateBridgeUplink(bridgeName, hostInterfaceName, defaultBridgeName, false); err != nil {
+		if err := c.validateBridgeUplink(bridgeName, hostInterfaceName, defaultBridgeName, integrationBridges, false); err != nil {
 			return errors.Join(err, c.updateUplinkStateStatus(
 				state,
 				hostInterfaceName,
@@ -475,7 +492,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 			err.Error(),
 		))
 	}
-	if err := c.validateBridgeUplink(bridgeName, hostInterfaceName, defaultBridgeName, true); err != nil {
+	if err := c.validateBridgeUplink(bridgeName, hostInterfaceName, defaultBridgeName, integrationBridges, true); err != nil {
 		return errors.Join(err, c.updateUplinkStateStatus(
 			state,
 			hostInterfaceName,
@@ -613,9 +630,10 @@ func (c *Controller) validateBridgeUplink(
 	bridgeName string,
 	hostInterfaceName string,
 	defaultGatewayBridgeName string,
+	integrationBridges sets.Set[string],
 	rejectHostInterfaceAsUplink bool,
 ) error {
-	if bridgeName == util.GetOVSIntegrationBridgeName() {
+	if integrationBridges.Has(bridgeName) {
 		return newDiscoveryError(
 			uplinkv1alpha1.UplinkStateReasonBridgeInvalid,
 			fmt.Errorf("OVN integration bridge %s cannot be used as an Uplink bridge",
@@ -1245,6 +1263,33 @@ type defaultOVSBridgeResolver struct {
 	ovsClient libovsdbclient.Client
 }
 
+func (r defaultOVSBridgeResolver) IntegrationBridges() (sets.Set[string], error) {
+	ovs, err := ovsops.GetOpenvSwitch(r.ovsClient)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read OVS integration bridge assignments: %w", err)
+	}
+	return integrationBridgeNames(ovs.ExternalIDs), nil
+}
+
+func integrationBridgeNames(externalIDs map[string]string) sets.Set[string] {
+	unnamed := externalIDs["ovn-bridge"]
+	if unnamed == "" {
+		unnamed = "br-int"
+	}
+	bridges := sets.New(unnamed, util.GetOVSIntegrationBridgeName())
+	// ovnkube.sh publishes ovn-remote-<chassis> before ovn-bridge-<chassis>.
+	// Look up the exact companion key: ovn-bridge-mappings and other
+	// ovn-bridge-* settings do not identify integration bridges.
+	for key := range externalIDs {
+		if chassis, ok := strings.CutPrefix(key, "ovn-remote-"); ok && chassis != "" {
+			if name := externalIDs["ovn-bridge-"+chassis]; name != "" {
+				bridges.Insert(name)
+			}
+		}
+	}
+	return bridges
+}
+
 func (r defaultOVSBridgeResolver) Resolve(hostInterfaceName string) (string, error) {
 	bridge, err := ovsops.GetBridge(r.ovsClient, hostInterfaceName)
 	if err == nil {
@@ -1442,7 +1487,7 @@ func (r defaultOVSBridgeResolver) ResolveByHostFunction(
 	return bridgeName, nil
 }
 
-func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string) (string, error) {
+func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string, integrationBridges sets.Set[string]) (string, error) {
 	bridges, err := ovsops.ListBridges(r.ovsClient)
 	if err != nil {
 		return "", newDiscoveryError(
@@ -1455,7 +1500,7 @@ func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nod
 	})
 	var lookupErrors []error
 	for _, bridge := range bridges {
-		if bridge.Name == util.GetOVSIntegrationBridgeName() {
+		if integrationBridges.Has(bridge.Name) {
 			continue
 		}
 		rep, err := util.GetDPUOps().FindHostRepresentorByPeerMAC(r.ovsClient, bridge, hostMAC, nodeName)
