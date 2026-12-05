@@ -97,67 +97,156 @@ func (mp *managementPortRepresentor) create() error {
 
 // migrateLegacyRepresentorName restores a DPU management-port representor that was
 // renamed to ovn-k8s-mp0 by an earlier version. An existing OVS interface must be
-// non-internal and carry a saved original name; another instance may own an
-// internal interface with this name. If the OVS row is gone, use the alias on
-// the representor identified by device discovery.
+// non-internal, carry a saved original name, and belong to this instance's
+// integration bridge. If the OVS row is gone, use the alias on the representor
+// identified by device discovery.
 func (mp *managementPortRepresentor) migrateLegacyRepresentorName() error {
 	if !config.IsModeDPU() || mp.ovsClient == nil {
 		return nil
 	}
 
+	// In DPU mode, mp.repDevName and mp.ifName both start with the representor's
+	// current Linux name. If it is still named ovn-k8s-mp0, both fields contain
+	// that legacy name. DPU may have been rebooted and that may have resulted in
+	// both containing its native name.
 	legacyIface, err := ovsops.GetOVSInterface(mp.ovsClient, types.K8sMgmtIntfName)
 	if errors.Is(err, libovsdbclient.ErrNotFound) {
+		// An earlier cleanup may have removed the OVS row before renaming the
+		// Linux link. Its alias can still tell us the original name.
 		return mp.migrateLegacyRepresentorNameFromAlias()
 	}
 	if err != nil {
 		return fmt.Errorf("failed to look up legacy management port representor %s: %w", types.K8sMgmtIntfName, err)
 	}
-	savedRepName := legacyIface.ExternalIDs[ovnOrigMgmtPortRepNameExternalID]
-	if legacyIface.Type == "internal" || savedRepName == "" || savedRepName == types.K8sMgmtIntfName {
-		return nil
+
+	// In the supported shared-OVS deployment, this DPU-mode instance and its
+	// full-mode peer each have their own integration bridge.
+	bridge, err := ovsops.GetPortBridge(mp.ovsClient, types.K8sMgmtIntfName)
+	if err != nil {
+		return fmt.Errorf("failed to determine bridge for legacy management port %s: %w", types.K8sMgmtIntfName, err)
+	}
+	if expectedBridge := util.GetOVSIntegrationBridgeName(); bridge.Name != expectedBridge {
+		// Full mode normally creates an internal ovn-k8s-mp0. If our management
+		// VF has a different Linux name, create() can use it and leave the peer alone.
+		if legacyIface.Type == "internal" && mp.repDevName != types.K8sMgmtIntfName {
+			return nil
+		}
+		// A foreign representor can record the same native name that create()
+		// would configure. If our VF still uses ovn-k8s-mp0, that name also
+		// collides with the peer's port. Stop before touching either link.
+		return fmt.Errorf("legacy management port %s is on bridge %s, expected %s", types.K8sMgmtIntfName, bridge.Name, expectedBridge)
 	}
 
-	klog.Infof("Restoring management port representor name from %s to %s", types.K8sMgmtIntfName, savedRepName)
-	if err := DeleteManagementPortRepInterface(types.DefaultNetworkName, types.K8sMgmtIntfName, savedRepName); err != nil {
-		return fmt.Errorf("failed to restore management port representor name from %s to %s: %w",
-			types.K8sMgmtIntfName, savedRepName, err)
+	// On our DPU bridge, ovn-k8s-mp0 should be a VF representor
+	// renamed by the old code. An internal port here needs operator attention.
+	if legacyIface.Type == "internal" {
+		return fmt.Errorf("unexpected internal interface %s on DPU integration bridge %s: expected a management port representor", types.K8sMgmtIntfName, bridge.Name)
 	}
+
+	// The old code saved the name it replaced in this external ID. Without
+	// a usable name, setup could succeed while ovn-k8s-mp0 stays occupied.
+	savedRepName := legacyIface.ExternalIDs[ovnOrigMgmtPortRepNameExternalID]
+	if savedRepName == "" || savedRepName == types.K8sMgmtIntfName {
+		return fmt.Errorf("cannot restore %s on bridge %s: external ID %s=%q does not identify its original name",
+			types.K8sMgmtIntfName, bridge.Name, ovnOrigMgmtPortRepNameExternalID, savedRepName)
+	}
+
+	// Looking up the representor for the host's management VF can return
+	// either the legacy name or the restored name.
+	// A third name means the OVS record and the lookup disagree.
+	if mp.repDevName != types.K8sMgmtIntfName && mp.repDevName != savedRepName {
+		return fmt.Errorf("legacy management port %s records original name %s, but discovered representor is %s",
+			types.K8sMgmtIntfName, savedRepName, mp.repDevName)
+	}
+
+	ops := util.GetNetLinkOps()
+	link, err := ops.LinkByName(types.K8sMgmtIntfName)
+	switch {
+	case err == nil:
+		// The link still has the legacy name. The saved name must be free
+		// because create() will use it to look up this same link again.
+		if err = checkRepresentorNameAvailable(savedRepName); err != nil {
+			return err
+		}
+		// Keep the OVS row and its saved name available for retry until the
+		// kernel has renamed this link to the exact target.
+		klog.Infof("Restoring management port representor name from %s to %s", types.K8sMgmtIntfName, savedRepName)
+		if err = tearDownAndRenameManagementPortLink(types.DefaultNetworkName, link, savedRepName); err != nil {
+			return err
+		}
+	case ops.IsLinkNotFoundError(err) && mp.repDevName == savedRepName:
+		// A reboot can restore the representor's native name while leaving
+		// the legacy OVS port behind. Verify that link before deleting the row.
+		if _, err = ops.LinkByName(savedRepName); err != nil {
+			return fmt.Errorf("failed to look up restored management port representor %s: %w", savedRepName, err)
+		}
+	default:
+		return fmt.Errorf("failed to look up legacy management port representor %s: %w", types.K8sMgmtIntfName, err)
+	}
+
+	// create() and the health check now need the native name. Record it before
+	// deleting the stale port so a retry can recognize the already-renamed link.
 	mp.repDevName = savedRepName
 	mp.ifName = savedRepName
-	return nil
+
+	// After migration succeeds, create() will try to bring up the representor
+	// and add it to the integration bridge under its native name.
+	return deleteManagementPortOVSInterface(types.DefaultNetworkName, types.K8sMgmtIntfName)
 }
 
-// migrateLegacyRepresentorNameFromAlias uses the link alias to recover when
-// deleting the OVS row has left the representor named ovn-k8s-mp0. Only recover
-// the representor identified by device discovery, and reject unusable or
-// occupied aliases to avoid reattaching it under the colliding legacy name.
+// migrateLegacyRepresentorNameFromAlias recovers the native Linux name when
+// the legacy OVS Interface row is already gone.
 func (mp *managementPortRepresentor) migrateLegacyRepresentorNameFromAlias() error {
+	// mp.repDevName is the Linux name found for the host's management VF.
+	// If it already has a different name, there is no legacy rename to undo.
 	if mp.repDevName != types.K8sMgmtIntfName {
 		return nil
 	}
+
 	link, err := util.GetNetLinkOps().LinkByName(mp.repDevName)
 	if err != nil {
 		return fmt.Errorf("failed to look up legacy management port representor %s: %w", mp.repDevName, err)
 	}
+
+	// When older versions renamed this link to ovn-k8s-mp0, they saved its
+	// previous name in the link alias. An empty alias or ovn-k8s-mp0 itself
+	// gives us no name to restore.
 	savedRepName := link.Attrs().Alias
 	if savedRepName == "" || savedRepName == types.K8sMgmtIntfName {
 		return fmt.Errorf("cannot restore management port representor %s: OVS interface is missing and link alias %q does not identify its original name", mp.repDevName, savedRepName)
 	}
-	if _, err = util.GetNetLinkOps().LinkByName(savedRepName); err == nil {
-		return fmt.Errorf("cannot restore management port representor %s: original name %s is already in use", mp.repDevName, savedRepName)
-	} else if !util.GetNetLinkOps().IsLinkNotFoundError(err) {
-		return fmt.Errorf("failed to check original management port representor name %s: %w", savedRepName, err)
+
+	// Check before taking the link down so a name collision or a lookup
+	// error leaves the representor in its current state.
+	if err = checkRepresentorNameAvailable(savedRepName); err != nil {
+		return err
 	}
 
 	klog.Infof("Restoring management port representor name from %s to alias %s", mp.repDevName, savedRepName)
+	// The legacy OVS port record is already gone. Bring the Linux link down so
+	// the kernel can rename it to the name saved in the alias.
 	if err = util.GetNetLinkOps().LinkSetDown(link); err != nil {
 		return fmt.Errorf("failed to bring down legacy management port representor %s: %w", mp.repDevName, err)
 	}
 	if err = util.GetNetLinkOps().LinkSetName(link, savedRepName); err != nil {
 		return fmt.Errorf("failed to restore management port representor name from %s to %s: %w", mp.repDevName, savedRepName, err)
 	}
+
+	// The kernel accepted the rename. create() will use the native name to
+	// try to bring the link up and add it to the integration bridge. Later
+	// health checks will look up the representor by this name too.
 	mp.repDevName = savedRepName
 	mp.ifName = savedRepName
+	return nil
+}
+
+func checkRepresentorNameAvailable(savedRepName string) error {
+	ops := util.GetNetLinkOps()
+	if _, err := ops.LinkByName(savedRepName); err == nil {
+		return fmt.Errorf("cannot restore management port representor %s: original name %s is already in use", types.K8sMgmtIntfName, savedRepName)
+	} else if !ops.IsLinkNotFoundError(err) {
+		return fmt.Errorf("failed to check original management port representor name %s: %w", savedRepName, err)
+	}
 	return nil
 }
 

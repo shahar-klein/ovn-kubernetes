@@ -105,6 +105,11 @@ func TearDownManagementPortLink(netName string, link netlink.Link, originalIfNam
 		klog.Warningf("No saved management port name for %s, renaming to %s", ifName, savedName)
 	}
 
+	return tearDownAndRenameManagementPortLink(netName, link, savedName)
+}
+
+func tearDownAndRenameManagementPortLink(netName string, link netlink.Link, savedName string) error {
+	ifName := link.Attrs().Name
 	klog.V(5).Infof("Tear down management port link %s for network %s", ifName, netName)
 
 	err := util.LinkAddrFlush(link)
@@ -117,7 +122,7 @@ func TearDownManagementPortLink(netName string, link netlink.Link, originalIfNam
 		return fmt.Errorf("failed to set link down for management port %s for network %s: %v", ifName, netName, err)
 	}
 
-	if savedName != "" && ifName != savedName {
+	if ifName != savedName {
 		klog.V(5).Infof("Restore the original management port name from %s to %s for network %s", ifName, savedName, netName)
 		err = util.GetNetLinkOps().LinkSetName(link, savedName)
 		if err != nil {
