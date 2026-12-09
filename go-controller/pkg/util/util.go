@@ -168,9 +168,9 @@ func GetMACVRFPortName(switchName string) string {
 }
 
 // GetPatchPortName determines the name of the patch port on the external
-// bridge, which connects to br-int
+// bridge, which connects to the configured integration bridge.
 func GetPatchPortName(bridgeID, nodeName string) string {
-	return types.PatchPortPrefix + GetExtPortName(bridgeID, nodeName) + types.PatchPortSuffix
+	return types.PatchPortPrefix + GetExtPortName(bridgeID, nodeName) + "-to-" + GetOVSIntegrationBridgeName()
 }
 
 // GetNodeInternalAddrs returns the first IPv4 and/or IPv6 InternalIP defined
@@ -239,7 +239,25 @@ func getFromOVSExternalIds(field string) (string, error) {
 
 // GetNodeChassisID returns the machine's OVN chassis ID
 func GetNodeChassisID() (string, error) {
+	if config.Default.OvnChassisName != "" {
+		return config.Default.OvnChassisName, nil
+	}
 	return getFromOVSExternalIds("system-id")
+}
+
+// GetOVSIntegrationBridgeName returns the integration bridge configured for
+// this instance, or the legacy bridge name when no override is set.
+func GetOVSIntegrationBridgeName() string {
+	if config.Default.OvnBridgeName != "" {
+		return config.Default.OvnBridgeName
+	}
+	return "br-int"
+}
+
+// OvnExternalIDKey returns an OVS external_ids key scoped to the configured
+// chassis, while preserving the legacy key for the default instance.
+func OvnExternalIDKey(key string) string {
+	return config.OvnExternalIDKey(key)
 }
 
 // GetHybridOverlayPortName returns the name of the hybrid overlay switch port

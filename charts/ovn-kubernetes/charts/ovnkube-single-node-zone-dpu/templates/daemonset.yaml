@@ -362,6 +362,10 @@ spec:
           value: "1.4.0"
         - name: OVNKUBE_NODE_MODE
           value: "dpu"
+        - name: OVN_KUBERNETES_CONNTRACK_ZONE
+          value: {{ .Values.global.conntrackZone | quote }}
+        - name: OVN_CT_ZONE_RANGE
+          value: {{ default "" .Values.ctZoneRange | quote }}
         - name: REPRESENTOR_METERING_NODES
           value: {{ default "" .Values.representorMeteringNodes | quote }}
         - name: OVN_EGRESSSERVICE_ENABLE
@@ -623,6 +627,10 @@ spec:
           value: "1.4.0"
         - name: OVNKUBE_NODE_MODE
           value: "dpu"
+        - name: OVN_CT_ZONE_RANGE
+          value: {{ default "" .Values.ctZoneRange | quote }}
+        - name: OVN_KUBERNETES_CONNTRACK_ZONE
+          value: {{ .Values.global.conntrackZone | quote }}
         - name: OVN_LOGLEVEL_CONTROLLER
           value: {{ .Values.ovnkubeSingleNodeZoneOvnHost.logging.level | quote }}
         - name: OVN_SSL_ENABLE

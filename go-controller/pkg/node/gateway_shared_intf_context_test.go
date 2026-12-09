@@ -76,7 +76,7 @@ func TestCleanupSharedGatewayContinuesAfterLookupFailure(t *testing.T) {
 	bridge := &vswitchd.Bridge{UUID: "bridge", Name: "br-ex"}
 	data := []libovsdbtest.TestData{
 		&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridge.UUID},
-			ExternalIDs: map[string]string{"ovn-bridge-mappings": types.PhysicalNetworkName + ":br-ex"}},
+			ExternalIDs: map[string]string{"system-id": "node-a", "ovn-bridge-mappings": types.PhysicalNetworkName + ":br-ex"}},
 		bridge,
 	}
 	for i := 0; i < 3; i++ {
@@ -139,7 +139,7 @@ func TestCleanupSharedGatewayWait(t *testing.T) {
 			config.OvnKubeNode.Mode = types.NodeModeFull
 			ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{OVSData: []libovsdbtest.TestData{
 				&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"bridge"},
-					ExternalIDs: map[string]string{"ovn-bridge-mappings": types.PhysicalNetworkName + ":br-ex"}},
+					ExternalIDs: map[string]string{"system-id": "node-a", "ovn-bridge-mappings": types.PhysicalNetworkName + ":br-ex"}},
 				&vswitchd.Bridge{UUID: "bridge", Name: "br-ex", Ports: []string{"patch-port"}},
 				&vswitchd.Port{UUID: "patch-port", Name: "patch-ovn", Interfaces: []string{"patch-iface"},
 					ExternalIDs: map[string]string{"ovn-localnet-port": "localnet"}},

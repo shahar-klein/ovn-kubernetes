@@ -302,13 +302,14 @@ func (oc *DefaultNodeNetworkController) GetOpenflowManager() (OpenflowManager, e
 }
 
 func clearOVSFlowTargets() error {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	_, _, err := util.RunOVSVsctl(
 		"--",
-		"clear", "bridge", "br-int", "netflow",
+		"clear", "bridge", bridgeName, "netflow",
 		"--",
-		"clear", "bridge", "br-int", "sflow",
+		"clear", "bridge", bridgeName, "sflow",
 		"--",
-		"clear", "bridge", "br-int", "ipfix",
+		"clear", "bridge", bridgeName, "ipfix",
 	)
 	if err != nil {
 		return err
@@ -345,6 +346,7 @@ func collectorsString(node *corev1.Node, targets []config.HostPort) (string, err
 }
 
 func setOVSFlowTargets(node *corev1.Node) error {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	if len(config.Monitoring.NetFlowTargets) != 0 {
 		collectors, err := collectorsString(node, config.Monitoring.NetFlowTargets)
 		if err != nil {
@@ -359,7 +361,7 @@ func setOVSFlowTargets(node *corev1.Node) error {
 			fmt.Sprintf("targets=[%s]", collectors),
 			"active_timeout=60",
 			"--",
-			"set", "bridge", "br-int", "netflow=@netflow",
+			"set", "bridge", bridgeName, "netflow=@netflow",
 		)
 		if err != nil {
 			return fmt.Errorf("error setting NetFlow: %v\n  %q", err, stderr)
@@ -379,7 +381,7 @@ func setOVSFlowTargets(node *corev1.Node) error {
 			"agent="+types.SFlowAgent,
 			fmt.Sprintf("targets=[%s]", collectors),
 			"--",
-			"set", "bridge", "br-int", "sflow=@sflow",
+			"set", "bridge", bridgeName, "sflow=@sflow",
 		)
 		if err != nil {
 			return fmt.Errorf("error setting SFlow: %v\n  %q", err, stderr)
@@ -405,7 +407,7 @@ func setOVSFlowTargets(node *corev1.Node) error {
 		if config.IPFIX.Sampling != 0 {
 			args = append(args, fmt.Sprintf("sampling=%d", config.IPFIX.Sampling))
 		}
-		args = append(args, "--", "set", "bridge", "br-int", "ipfix=@ipfix")
+		args = append(args, "--", "set", "bridge", bridgeName, "ipfix=@ipfix")
 		_, stderr, err := util.RunOVSVsctl(args...)
 		if err != nil {
 			return fmt.Errorf("error setting IPFIX: %v\n  %q", err, stderr)
@@ -482,13 +484,13 @@ func setupOVNNode(node *corev1.Node) error {
 		"set",
 		"Open_vSwitch",
 		".",
-		fmt.Sprintf("external_ids:ovn-encap-type=%s", config.Default.EncapType),
-		fmt.Sprintf("external_ids:ovn-encap-ip=%s", config.Default.EffectiveEncapIP),
-		fmt.Sprintf("external_ids:ovn-remote-probe-interval=%d",
+		fmt.Sprintf("external_ids:%s=%s", util.OvnExternalIDKey("ovn-encap-type"), config.Default.EncapType),
+		fmt.Sprintf("external_ids:%s=%s", util.OvnExternalIDKey("ovn-encap-ip"), config.Default.EffectiveEncapIP),
+		fmt.Sprintf("external_ids:%s=%d", util.OvnExternalIDKey("ovn-remote-probe-interval"),
 			config.Default.InactivityProbe),
-		fmt.Sprintf("external_ids:ovn-bridge-remote-probe-interval=%d",
+		fmt.Sprintf("external_ids:%s=%d", types.OVNOpenFlowProbeExternalID,
 			config.Default.OpenFlowProbe),
-		fmt.Sprintf("external_ids:ovn-encap-tos=%s",
+		fmt.Sprintf("external_ids:%s=%s", util.OvnExternalIDKey("ovn-encap-tos"),
 			config.Default.EncapToSValue),
 		// bundle-idle-timeout default value is 10s, it should be set
 		// as high as the ovn-bridge-remote-probe-interval to allow ovn-controller
@@ -496,30 +498,39 @@ func setupOVNNode(node *corev1.Node) error {
 		fmt.Sprintf("other_config:bundle-idle-timeout=%d",
 			config.Default.OpenFlowProbe),
 		// Tell ovn-controller to make this node/chassis an interconnect gateway.
-		"external_ids:ovn-is-interconn=true",
-		fmt.Sprintf("external_ids:ovn-monitor-all=%t", config.Default.MonitorAll),
-		fmt.Sprintf("external_ids:ovn-ofctrl-wait-before-clear=%d", config.Default.OfctrlWaitBeforeClear),
-		fmt.Sprintf("external_ids:ovn-enable-lflow-cache=%t", config.Default.LFlowCacheEnable),
+		fmt.Sprintf("external_ids:%s=true", util.OvnExternalIDKey("ovn-is-interconn")),
+		fmt.Sprintf("external_ids:%s=%t", util.OvnExternalIDKey("ovn-monitor-all"), config.Default.MonitorAll),
+		fmt.Sprintf("external_ids:%s=%t", util.OvnExternalIDKey("ovn-enable-lflow-cache"), config.Default.LFlowCacheEnable),
 		// when creating tunnel ports set local_ip, helps ensures multiple interfaces and ipv6 will work
-		"external_ids:ovn-set-local-ip=\"true\"",
+		fmt.Sprintf("external_ids:%s=\"true\"", util.OvnExternalIDKey("ovn-set-local-ip")),
+	}
+	if config.Default.OvnBridgeName != "" {
+		setExternalIdsCmd = append(setExternalIdsCmd,
+			fmt.Sprintf("external_ids:%s=%s", util.OvnExternalIDKey("ovn-bridge"), config.Default.OvnBridgeName),
+		)
+	}
+	if config.Default.CTZoneRange != "" {
+		setExternalIdsCmd = append(setExternalIdsCmd,
+			fmt.Sprintf("external_ids:%s=%s", util.OvnExternalIDKey("ct-zone-range"), config.Default.CTZoneRange),
+		)
 	}
 
 	if config.Default.LFlowCacheLimit > 0 {
 		setExternalIdsCmd = append(setExternalIdsCmd,
-			fmt.Sprintf("external_ids:ovn-limit-lflow-cache=%d", config.Default.LFlowCacheLimit),
+			fmt.Sprintf("external_ids:%s=%d", util.OvnExternalIDKey("ovn-limit-lflow-cache"), config.Default.LFlowCacheLimit),
 		)
 	}
 
 	if config.Default.LFlowCacheLimitKb > 0 {
 		setExternalIdsCmd = append(setExternalIdsCmd,
-			fmt.Sprintf("external_ids:ovn-memlimit-lflow-cache-kb=%d", config.Default.LFlowCacheLimitKb),
+			fmt.Sprintf("external_ids:%s=%d", util.OvnExternalIDKey("ovn-memlimit-lflow-cache-kb"), config.Default.LFlowCacheLimitKb),
 		)
 	}
 
 	// In the case of DPU, the hostname should be that of the DPU and not
 	// the K8s Node's. So skip setting the incorrect hostname.
 	if config.IsModeDPUHost() || config.IsModeFull() {
-		setExternalIdsCmd = append(setExternalIdsCmd, fmt.Sprintf("external_ids:hostname=\"%s\"", node.Name))
+		setExternalIdsCmd = append(setExternalIdsCmd, fmt.Sprintf("external_ids:%s=\"%s\"", util.OvnExternalIDKey("hostname"), node.Name))
 	}
 
 	_, stderr, err := util.RunOVSVsctl(setExternalIdsCmd...)
@@ -599,6 +610,7 @@ func setEncapPort(ctx context.Context) error {
 }
 
 func isOVNControllerReady(ovsClient client.Client) (bool, error) {
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	// check node's connection status
 	ret, _, err := util.RunOVNControllerAppCtl("connection-status")
 	if err != nil {
@@ -609,16 +621,16 @@ func isOVNControllerReady(ovsClient client.Client) (bool, error) {
 		return false, nil
 	}
 
-	// check whether br-int exists on node
-	if _, err := ovsops.GetBridge(ovsClient, "br-int"); err != nil {
+	// check whether the integration bridge exists on node
+	if _, err := ovsops.GetBridge(ovsClient, bridgeName); err != nil {
 		if !errors.Is(err, client.ErrNotFound) {
-			return false, fmt.Errorf("could not check br-int bridge existence: %w", err)
+			return false, fmt.Errorf("could not check %s bridge existence: %w", bridgeName, err)
 		}
 		return false, nil
 	}
 
-	// check by dumping br-int flow entries
-	stdout, _, err := util.RunOVSOfctl("dump-aggregate", "br-int")
+	// check by dumping integration bridge flow entries
+	stdout, _, err := util.RunOVSOfctl("dump-aggregate", bridgeName)
 	if err != nil {
 		klog.V(5).Infof("Error dumping aggregate flows: %v", err)
 		return false, nil
@@ -1073,8 +1085,8 @@ func (nc *DefaultNodeNetworkController) Start(ctx context.Context) (err error) {
 		if err := ovsops.DeleteBridge(nc.ovsClient, "br-ext"); err != nil {
 			klog.Errorf("Deletion of bridge br-ext failed: %v", err)
 		}
-		if err := ovsops.DeletePortWithInterfaces(nc.ovsClient, "br-int", "int"); err != nil {
-			klog.Errorf("Deletion of port int on br-int failed: %v", err)
+		if err := ovsops.DeletePortWithInterfaces(nc.ovsClient, util.GetOVSIntegrationBridgeName(), "int"); err != nil {
+			klog.Errorf("Deletion of port int on integration bridge failed: %v", err)
 		}
 	}
 

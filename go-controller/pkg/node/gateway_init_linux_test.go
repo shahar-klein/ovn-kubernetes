@@ -22,6 +22,7 @@ import (
 	"github.com/containernetworking/plugins/pkg/testutils"
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	"github.com/k8snetworkplumbingwg/sriovnet"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/mock"
 	"github.com/urfave/cli/v2"
 	"github.com/vishvananda/netlink"
@@ -261,12 +262,15 @@ func shareGatewayInterfaceTest(app *cli.App, testNS ns.NetNS,
 			// which writes ovn-encap-ip via libovsdb (asserted after Init)
 			// and asks ovn-controller to reconnect.
 			fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-				Cmd: "ovn-appctl --timeout=5 -t ovn-controller exit --restart",
+				Cmd: "ovn-appctl -t /var/run/ovn/ovn-controller.1234.ctl --timeout=5 exit --restart",
 			})
 		}
 
 		err = util.SetExec(fexec)
 		Expect(err).NotTo(HaveOccurred())
+		if setNodeIP {
+			Expect(util.SetupMockOVNControllerPidFile()).To(Succeed())
+		}
 
 		_, err = config.InitConfig(ctx, fexec, nil)
 		Expect(err).NotTo(HaveOccurred())
@@ -291,6 +295,7 @@ func shareGatewayInterfaceTest(app *cli.App, testNS ns.NetNS,
 
 		ovsClient, ovsCleanup := newTestOVSClient()
 		defer ovsCleanup.Cleanup()
+		Expect(ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{"system-id": systemID})).To(Succeed())
 
 		// Make Management port
 		hostSubnets := ovntest.MustParseIPNets(nodeSubnet)
@@ -745,7 +750,7 @@ func shareGatewayInterfaceDPUTest(app *cli.App, testNS ns.NetNS,
 			// can resolve via libovsdb.
 			ovsClient, ovsCleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
 				OVSData: []libovsdbtest.TestData{
-					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"brphys-uuid"}},
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", ExternalIDs: map[string]string{"system-id": "cb9ec8fa-b409-4ef3-9f42-d9283c47aac6"}, Bridges: []string{"brphys-uuid"}},
 					&vswitchd.Bridge{UUID: "brphys-uuid", Name: brphys, Ports: []string{"p0-port-uuid", "pf0hpf-port-uuid"}},
 					&vswitchd.Port{UUID: "p0-port-uuid", Name: uplinkPort, Interfaces: []string{"p0-iface-uuid"}},
 					&vswitchd.Interface{UUID: "p0-iface-uuid", Name: uplinkPort, Type: "system"},
@@ -1147,11 +1152,12 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0`
 		// which writes ovn-encap-ip via libovsdb (asserted after Init) and
 		// asks ovn-controller to reconnect.
 		fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-			Cmd: "ovn-appctl --timeout=5 -t ovn-controller exit --restart",
+			Cmd: "ovn-appctl -t /var/run/ovn/ovn-controller.1234.ctl --timeout=5 exit --restart",
 		})
 
 		err := util.SetExec(fexec)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(util.SetupMockOVNControllerPidFile()).To(Succeed())
 
 		_, err = config.InitConfig(ctx, fexec, nil)
 		Expect(err).NotTo(HaveOccurred())
@@ -1184,6 +1190,7 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0`
 
 		ovsClient, ovsCleanup := newTestOVSClient()
 		defer ovsCleanup.Cleanup()
+		Expect(ovsops.UpdateOpenvSwitchExternalIDs(ovsClient, map[string]string{"system-id": systemID})).To(Succeed())
 
 		// Make Management port
 		hostSubnets := ovntest.MustParseIPNets(nodeSubnet)
@@ -1382,6 +1389,9 @@ var _ = Describe("Gateway Init Operations", func() {
 	BeforeEach(func() {
 		// Restore global default values before each testcase
 		Expect(config.PrepareTestConfig()).To(Succeed())
+		previousFS := util.AppFs
+		util.AppFs = afero.NewMemMapFs()
+		DeferCleanup(func() { util.AppFs = previousFS })
 
 		app = cli.NewApp()
 		app.Name = "test"

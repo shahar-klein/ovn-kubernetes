@@ -664,9 +664,13 @@ var _ = Describe("Node DPU tests", func() {
 			Expect(ps.nadStates[udnNADKey].revalidate).To(BeFalse())
 		})
 
-		It("Deletes orphaned representor port when pod no longer exists", func() {
+		DescribeTable("Deletes only local orphaned representors", func(bridge string) {
+			previous := config.Default.OvnBridgeName
+			DeferCleanup(func() { config.Default.OvnBridgeName = previous })
+			config.Default.OvnBridgeName = bridge
 			cleanup := setupOVSHarnessWithInterfaces(ctrl, []ovsInterfaceData{
 				{name: "pf0vf9", sandbox: "sb-old", vfNetdevName: "pf0vf9", ifaceID: "foo-ns_gone-pod", ifaceIDVer: "uid-gone"},
+				{name: "peer-rep", bridge: "br-peer", sandbox: "sb-old", vfNetdevName: "peer-rep", ifaceID: "foo-ns_gone-pod", ifaceIDVer: "uid-gone"},
 			})
 			defer cleanup()
 
@@ -678,7 +682,8 @@ var _ = Describe("Node DPU tests", func() {
 
 			Expect(ctrl.podStates.GetKeys()).To(BeEmpty())
 			expectOVSPortAndInterfaceAbsent(ctrl.ovsClient, "pf0vf9")
-		})
+			expectOVSPortAndInterfacePresent(ctrl.ovsClient, "peer-rep")
+		}, Entry("default bridge", ""), Entry("named bridge", "br-blue"))
 
 		It("Handles mix of existing and orphaned ports", func() {
 			cleanup := setupOVSHarnessWithInterfaces(ctrl, []ovsInterfaceData{
@@ -1715,6 +1720,7 @@ var _ = Describe("Node DPU tests", func() {
 
 // ovsInterfaceData holds the external IDs for setting up an OVS interface in tests.
 type ovsInterfaceData struct {
+	bridge       string // defaults to the configured integration bridge
 	name         string
 	sandbox      string
 	vfNetdevName string
@@ -1724,15 +1730,19 @@ type ovsInterfaceData struct {
 }
 
 // setupOVSHarnessWithInterfaces creates a fresh OVS test harness with the specified
-// interfaces on br-int and updates ctrl.ovsClient. Returns a cleanup function.
+// interfaces and updates ctrl.ovsClient. Returns a cleanup function.
 func setupOVSHarnessWithInterfaces(ctrl *Controller, ifaces []ovsInterfaceData) func() {
-	var portUUIDs []string
+	portsByBridge := map[string][]string{util.GetOVSIntegrationBridgeName(): nil}
 	var ovsData []libovsdbtest.TestData
 
 	for _, iface := range ifaces {
 		portUUID := fmt.Sprintf("port-%s-uuid", iface.name)
 		intfUUID := fmt.Sprintf("intf-%s-uuid", iface.name)
-		portUUIDs = append(portUUIDs, portUUID)
+		bridge := iface.bridge
+		if bridge == "" {
+			bridge = util.GetOVSIntegrationBridgeName()
+		}
+		portsByBridge[bridge] = append(portsByBridge[bridge], portUUID)
 
 		extIDs := map[string]string{}
 		if iface.sandbox != "" {
@@ -1757,10 +1767,13 @@ func setupOVSHarnessWithInterfaces(ctrl *Controller, ifaces []ovsInterfaceData) 
 		)
 	}
 
-	ovsData = append(ovsData,
-		&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"bridge-br-int-uuid"}},
-		&vswitchd.Bridge{UUID: "bridge-br-int-uuid", Name: "br-int", Ports: portUUIDs},
-	)
+	root := &vswitchd.OpenvSwitch{UUID: "root-ovs"}
+	for bridge, ports := range portsByBridge {
+		id := "bridge-" + bridge + "-uuid"
+		root.Bridges = append(root.Bridges, id)
+		ovsData = append(ovsData, &vswitchd.Bridge{UUID: id, Name: bridge, Ports: ports})
+	}
+	ovsData = append(ovsData, root)
 
 	ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
 		OVSData: ovsData,

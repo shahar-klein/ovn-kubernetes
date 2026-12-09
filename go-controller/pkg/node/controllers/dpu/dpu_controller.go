@@ -5,6 +5,7 @@ package dpu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -26,7 +27,6 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
-	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops/ovs"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/tracing"
@@ -282,7 +282,11 @@ func (c *Controller) bootstrapDPUPodMapFromOVS() error {
 		return item.ExternalIDs["sandbox"] != "" && item.ExternalIDs["netdev-name"] != ""
 	}
 
-	ovsIfaces, err := ovsops.FindInterfacesWithPredicate(c.ovsClient, p)
+	bridgeName := util.GetOVSIntegrationBridgeName()
+	ovsIfaces, err := libovsdbops.FindInterfacesOnBridge(c.ovsClient, bridgeName, p)
+	if errors.Is(err, libovsdbclient.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to find representor interfaces during DPU bootstrap: %w", err)
 	}
@@ -375,10 +379,10 @@ func (c *Controller) bootstrapDPUPodMapFromOVS() error {
 
 	if len(orphanedPorts) > 0 {
 		c.setRepPortInterfacesDown(orphanedPorts)
-		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, "br-int", orphanedPorts...); err != nil {
+		if err := libovsdbops.DeleteMultiplePortsWithInterfaces(c.ovsClient, bridgeName, orphanedPorts...); err != nil {
 			errs = append(errs, fmt.Errorf("DPU bootstrap: failed to delete orphaned representor ports %v: %w", orphanedPorts, err))
 		} else {
-			klog.Infof("DPU bootstrap: deleted orphaned representor ports %v from br-int", orphanedPorts)
+			klog.Infof("DPU bootstrap: deleted orphaned representor ports %v from %s", orphanedPorts, bridgeName)
 		}
 	}
 

@@ -105,6 +105,11 @@ func TearDownManagementPortLink(netName string, link netlink.Link, originalIfNam
 		klog.Warningf("No saved management port name for %s, renaming to %s", ifName, savedName)
 	}
 
+	return tearDownAndRenameManagementPortLink(netName, link, savedName)
+}
+
+func tearDownAndRenameManagementPortLink(netName string, link netlink.Link, savedName string) error {
+	ifName := link.Attrs().Name
 	klog.V(5).Infof("Tear down management port link %s for network %s", ifName, netName)
 
 	err := util.LinkAddrFlush(link)
@@ -117,7 +122,7 @@ func TearDownManagementPortLink(netName string, link netlink.Link, originalIfNam
 		return fmt.Errorf("failed to set link down for management port %s for network %s: %v", ifName, netName, err)
 	}
 
-	if savedName != "" && ifName != savedName {
+	if ifName != savedName {
 		klog.V(5).Infof("Restore the original management port name from %s to %s for network %s", ifName, savedName, netName)
 		err = util.GetNetLinkOps().LinkSetName(link, savedName)
 		if err != nil {
@@ -128,13 +133,14 @@ func TearDownManagementPortLink(netName string, link netlink.Link, originalIfNam
 }
 
 func createManagementPortOVSRepresentor(netName, ifname, ifaceid string, mtu int, externalIds []string) error {
-	br_type, err := util.GetDatapathType("br-int")
+	bridgeName := util.GetOVSIntegrationBridgeName()
+	br_type, err := util.GetDatapathType(bridgeName)
 	if err != nil {
-		return fmt.Errorf("failed to get datapath type for bridge br-int : %v", err)
+		return fmt.Errorf("failed to get datapath type for bridge %s : %v", bridgeName, err)
 	}
 
 	ovsArgs := []string{
-		"--", "--may-exist", "add-port", "br-int", ifname,
+		"--", "--may-exist", "add-port", bridgeName, ifname,
 		"--", "set", "interface", ifname,
 		"external-ids:iface-id=" + ifaceid,
 	}
@@ -148,13 +154,13 @@ func createManagementPortOVSRepresentor(netName, ifname, ifaceid string, mtu int
 		ovsArgs = append(ovsArgs, fmt.Sprintf("mtu_request=%v", mtu))
 	}
 
-	klog.V(5).Infof("Add OVS representor OVS interface %s to bridge br-int for network %s: ifaceID %s mtu %v externalIDs %v",
-		ifname, netName, ifaceid, mtu, externalIds)
+	klog.V(5).Infof("Add OVS representor OVS interface %s to bridge %s for network %s: ifaceID %s mtu %v externalIDs %v",
+		ifname, bridgeName, netName, ifaceid, mtu, externalIds)
 	// Plug management port representor to OVS.
 	stdout, stderr, err := util.RunOVSVsctl(ovsArgs...)
 	if err != nil {
-		klog.Errorf("Failed to add port %q to br-int, stdout: %q, stderr: %q, error: %v",
-			ifname, stdout, stderr, err)
+		klog.Errorf("Failed to add port %q to %s, stdout: %q, stderr: %q, error: %v",
+			ifname, bridgeName, stdout, stderr, err)
 		return err
 	}
 	return nil
@@ -162,10 +168,11 @@ func createManagementPortOVSRepresentor(netName, ifname, ifaceid string, mtu int
 
 // deleteManagementPortOVSInterface delete the management port OVS interface from the br-int bridge:
 func deleteManagementPortOVSInterface(network, ovsIfName string) error {
-	stdout, stderr, err := util.RunOVSVsctl("--if-exists", "del-port", "br-int", ovsIfName)
+	bridgeName := util.GetOVSIntegrationBridgeName()
+	stdout, stderr, err := util.RunOVSVsctl("--if-exists", "del-port", bridgeName, ovsIfName)
 	if err != nil {
-		return fmt.Errorf("failed to delete port %s from br-int for network %s, stdout: %q, stderr: %q, error: %v",
-			ovsIfName, network, stdout, stderr, err)
+		return fmt.Errorf("failed to delete port %s from %s for network %s, stdout: %q, stderr: %q, error: %v",
+			ovsIfName, bridgeName, network, stdout, stderr, err)
 	}
 	return nil
 }

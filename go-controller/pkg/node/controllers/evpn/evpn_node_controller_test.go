@@ -55,14 +55,15 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func newTestOVSClient() (libovsdbclient.Client, *libovsdbtest.Context) {
-	bridgeUUID := "bridge-br-int-uuid"
-	ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
-		OVSData: []libovsdbtest.TestData{
-			&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
-			&vswitchd.Bridge{UUID: bridgeUUID, Name: ovsBridgeInt},
-		},
-	})
+func newTestOVSClient(bridgeNames ...string) (libovsdbclient.Client, *libovsdbtest.Context) {
+	ovs := &vswitchd.OpenvSwitch{UUID: "root-ovs"}
+	data := []libovsdbtest.TestData{ovs}
+	for _, name := range bridgeNames {
+		bridge := &vswitchd.Bridge{UUID: "bridge-" + name, Name: name}
+		ovs.Bridges = append(ovs.Bridges, bridge.UUID)
+		data = append(data, bridge)
+	}
+	ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{OVSData: data})
 	ExpectWithOffset(1, err).NotTo(HaveOccurred())
 	return ovsClient, testCtx
 }
@@ -81,7 +82,7 @@ var _ = Describe("EVPN node controller", func() {
 
 		BeforeEach(func() {
 			Expect(config.PrepareTestConfig()).To(Succeed())
-			ovsClient, ovsCleanup = newTestOVSClient()
+			ovsClient, ovsCleanup = newTestOVSClient("br-int")
 		})
 
 		AfterEach(func() {
@@ -766,7 +767,7 @@ var _ = Describe("EVPN node controller", func() {
 		It("cleans up stale OVS ports for a VTEP", func() {
 			// Create a stale OVS port using the production helper
 			stalePortName := "evovs-stale"
-			Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, stalePortName,
+			Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, util.GetOVSIntegrationBridgeName(), stalePortName,
 				map[string]string{types.EVPNVTEPExternalID: vtepName}, nil)).To(Succeed())
 
 			// Verify the port exists before cleanup
@@ -784,6 +785,63 @@ var _ = Describe("EVPN node controller", func() {
 			Expect(err).To(HaveOccurred())
 		})
 	})
+
+	DescribeTable("creates and cleans up EVPN ports on the configured integration bridge", func(cleanup func(*Controller) error) {
+		const (
+			localBridge = "br-evpn"
+			peerBridge  = "br-int"
+			localPort   = "ovl2-blue"
+			peerPort    = "ovl2-peer"
+		)
+		previousBridge := config.Default.OvnBridgeName
+		DeferCleanup(func() { config.Default.OvnBridgeName = previousBridge })
+		config.Default.OvnBridgeName = localBridge
+		ovsClient, ovsCleanup := newTestOVSClient(localBridge, peerBridge)
+		DeferCleanup(ovsCleanup.Cleanup)
+
+		linuxBridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: GetEVPNBridgeName(vtepName)}}
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: localPort}}
+		links := mocks.NewNetLinkOps(GinkgoT())
+		DeferCleanup(util.SetNetLinkOpMockInst, util.GetNetLinkOps())
+		util.SetNetLinkOpMockInst(links)
+		links.On("LinkByName", localPort).Return(link, nil)
+		links.On("LinkByName", linuxBridge.Name).Return(linuxBridge, nil)
+		links.On("LinkSetMaster", link, linuxBridge).Return(nil)
+		links.On("LinkSetUp", link).Return(nil)
+		links.On("BridgeVlanAdd", link, uint16(100), true, true, false, true).Return(nil)
+
+		ctrl := &Controller{ovsClient: ovsClient}
+		networks := []evpnNetworkInfo{{ovsPortName: localPort, macVRFLSPName: "blue-mac-vrf", macVRFVID: 100}}
+		Expect(ctrl.reconcileOVSPorts(vtepName, linuxBridge.Name, networks)).To(Succeed())
+
+		// Use the same VTEP tag so only bridge membership distinguishes the peer port during cleanup.
+		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, peerBridge, peerPort,
+			map[string]string{types.EVPNVTEPExternalID: vtepName}, nil)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(libovsdbops.GetPortBridge(ovsClient, localPort)).To(HaveField("Name", localBridge))
+			g.Expect(libovsdbops.GetPortBridge(ovsClient, peerPort)).To(HaveField("Name", peerBridge))
+		}).Should(Succeed())
+
+		Expect(cleanup(ctrl)).To(Succeed())
+		Eventually(func(g Gomega) {
+			_, err := libovsdbops.GetOVSPort(ovsClient, localPort)
+			g.Expect(err).To(MatchError(libovsdbclient.ErrNotFound))
+			g.Expect(libovsdbops.GetPortBridge(ovsClient, peerPort)).To(HaveField("Name", peerBridge))
+		}).Should(Succeed())
+	},
+		Entry("when a network is removed", func(c *Controller) error {
+			return c.reconcileOVSPorts(vtepName, GetEVPNBridgeName(vtepName), nil)
+		}),
+		Entry("when a VTEP is deleted", func(c *Controller) error {
+			ndm := &ndmmocks.Interface{}
+			ndm.On("DeleteLink", mock.Anything).Return(nil)
+			c.ndm = ndm
+			return c.deleteVTEPDevices(vtepName)
+		}),
+		Entry("when startup finds a stale VTEP", func(c *Controller) error {
+			return c.cleanupStaleOVSPorts(sets.New[string]())
+		}),
+	)
 
 	Describe("address change reconciliation", func() {
 		var (
@@ -829,7 +887,7 @@ var _ = Describe("EVPN node controller", func() {
 
 			fakeNM = &networkmanager.FakeNetworkManager{}
 			var ovsClient libovsdbclient.Client
-			ovsClient, ovsCleanup = newTestOVSClient()
+			ovsClient, ovsCleanup = newTestOVSClient("br-int")
 			ctrl, err = NewController(nodeName, wf, &kube.Kube{KClient: kubeClient}, ndm, fakeNM, ovsClient, am)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ctrl.Start()).To(Succeed())
@@ -1339,17 +1397,17 @@ var _ = Describe("cleanupStaleOVSPorts", func() {
 	It("removes OVS ports for deleted VTEPs and preserves active ones", func() {
 		Expect(config.PrepareTestConfig()).To(Succeed())
 
-		ovsClient, ovsCleanup := newTestOVSClient()
+		ovsClient, ovsCleanup := newTestOVSClient("br-int")
 		defer ovsCleanup.Cleanup()
 
 		By("creating OVS ports that belonged to a now-deleted VTEP")
-		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, "evovs-stale1",
+		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, util.GetOVSIntegrationBridgeName(), "evovs-stale1",
 			map[string]string{types.EVPNVTEPExternalID: "deleted-vtep"}, nil)).To(Succeed())
-		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, "evovs-stale2",
+		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, util.GetOVSIntegrationBridgeName(), "evovs-stale2",
 			map[string]string{types.EVPNVTEPExternalID: "deleted-vtep"}, nil)).To(Succeed())
 
 		By("creating an OVS port for a VTEP that still exists")
-		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, "evovs-active",
+		Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, util.GetOVSIntegrationBridgeName(), "evovs-active",
 			map[string]string{types.EVPNVTEPExternalID: vtepName}, nil)).To(Succeed())
 
 		ctrl := &Controller{ovsClient: ovsClient}
