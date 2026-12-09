@@ -50,8 +50,6 @@ type nodeAddressManager interface {
 }
 
 const (
-	ovsBridgeInt = "br-int"
-
 	// reconcileNodeAddressChange is a synthetic key enqueued into the VTEP
 	// controller workqueue when node addresses change. It triggers
 	// reconciliation of unmanaged VTEPs whose annotated IPs are stale.
@@ -602,7 +600,7 @@ func (c *Controller) reconcileOVSPorts(vtepName, bridgeName string, networks []e
 	for _, port := range ports {
 		if !desiredPorts.Has(port.Name) {
 			klog.Infof("OVS port %s no longer needed for VTEP %s, removing", port.Name, vtepName)
-			if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, ovsBridgeInt, port.Name); err != nil {
+			if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, util.GetOVSIntegrationBridgeName(), port.Name); err != nil {
 				return fmt.Errorf("failed to delete stale OVS port %s: %w", port.Name, err)
 			}
 		}
@@ -615,7 +613,7 @@ func (c *Controller) reconcileOVSPorts(vtepName, bridgeName string, networks []e
 // The iface-id on the Interface external_ids is set to macVRFLSPName so that ovn-controller can bind the
 // corresponding MAC-VRF logical switch port to this OVS port.
 func (c *Controller) ensureOVSPort(vtepName, bridgeName, portName, macVRFLSPName string, vid int) error {
-	if err := libovsdbops.CreateOrUpdatePortWithInterface(c.ovsClient, ovsBridgeInt, portName,
+	if err := libovsdbops.CreateOrUpdatePortWithInterface(c.ovsClient, util.GetOVSIntegrationBridgeName(), portName,
 		map[string]string{types.EVPNVTEPExternalID: vtepName},
 		map[string]string{"iface-id": macVRFLSPName}); err != nil {
 		return fmt.Errorf("failed to create OVS port %s: %w", portName, err)
@@ -654,7 +652,7 @@ func (c *Controller) deleteVTEPDevices(vtepName string) error {
 		errs = append(errs, fmt.Errorf("failed to list VTEP %s OVS ports: %w", vtepName, err))
 	}
 	for _, port := range ports {
-		if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, ovsBridgeInt, port.Name); err != nil {
+		if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, util.GetOVSIntegrationBridgeName(), port.Name); err != nil {
 			errs = append(errs, fmt.Errorf("failed to delete VTEP %s OVS port %s: %w", vtepName, port.Name, err))
 		}
 	}
@@ -708,7 +706,7 @@ func (c *Controller) cleanupStaleOVSPorts(activeVTEPs sets.Set[string]) error {
 	var errs []error
 	for _, port := range ports {
 		klog.Infof("Cleaning up stale OVS port %s (VTEP %s no longer exists)", port.Name, port.ExternalIDs[types.EVPNVTEPExternalID])
-		if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, ovsBridgeInt, port.Name); err != nil {
+		if err := libovsdbops.DeletePortWithInterfaces(c.ovsClient, util.GetOVSIntegrationBridgeName(), port.Name); err != nil {
 			errs = append(errs, fmt.Errorf("failed to delete stale OVS port %s: %w", port.Name, err))
 		}
 	}

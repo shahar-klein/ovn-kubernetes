@@ -62,6 +62,8 @@ global:
   gatewayOptions: ""
   # -- host ports excluded from conntrack marking, e.g. "6081/udp"
   skipCTMarkHostPorts: ""
+  # -- Base conntrack zone for OVN-Kubernetes gateway OpenFlow rules (OVN_KUBERNETES_CONNTRACK_ZONE). Separate from ovn-controller allocation via ctZoneRange.
+  conntrackZone: 64000
   dockerConfigSecret:
     # -- name of the container registry hosting the images
     registry: nvcr.io

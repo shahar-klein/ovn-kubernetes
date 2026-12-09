@@ -221,6 +221,26 @@ func FindPortsForPortOrInterface(ovsClient libovsdbclient.Client, name string) (
 //	          -- --may-exist add-port <bridge> <uplink>
 //	          -- set port <uplink> other-config:transient=true
 func CreateOrUpdateNicBridge(ovsClient libovsdbclient.Client, bridgeName, uplinkName, hwaddr string) error {
+	return createOrUpdateNicBridge(ovsClient, bridgeName, uplinkName, hwaddr, nil)
+}
+
+// CreateOrUpdateGatewayNicBridge claims ownership in the same transaction that
+// configures the bridge and its ports. A conflicting claim aborts all changes.
+// An empty chassisName uses OVS system-id.
+func CreateOrUpdateGatewayNicBridge(ovsClient libovsdbclient.Client, bridgeName, uplinkName, hwaddr, chassisName string) error {
+	return createOrUpdateNicBridge(ovsClient, bridgeName, uplinkName, hwaddr, &chassisName)
+}
+
+func createOrUpdateNicBridge(ovsClient libovsdbclient.Client, bridgeName, uplinkName, hwaddr string, chassisName *string) error {
+	var ownershipOps []ovsdb.Operation
+	var owner string
+	if chassisName != nil {
+		var err error
+		ownershipOps, owner, err = gatewayBridgeOwnershipOps(ovsClient, bridgeName, *chassisName, true)
+		if err != nil {
+			return err
+		}
+	}
 	// Refuse to silently re-parent any port that's already attached to a
 	// different bridge — ovs-vsctl add-port errors out in that case. This
 	// applies to both the uplink port and the bridge's same-named internal
@@ -251,6 +271,9 @@ func CreateOrUpdateNicBridge(ovsClient libovsdbclient.Client, bridgeName, uplink
 		OtherConfig: map[string]string{
 			"hwaddr": hwaddr,
 		},
+	}
+	if chassisName != nil {
+		bridge.ExternalIDs[types.GatewayBridgeOwnerExternalID] = owner
 	}
 	// Internal bridge port/interface (named after the bridge).
 	internalIface := &vswitchd.Interface{Name: bridgeName, Type: "internal"}
@@ -318,7 +341,7 @@ func CreateOrUpdateNicBridge(ovsClient libovsdbclient.Client, bridgeName, uplink
 	}
 
 	m := newModelClient(ovsClient)
-	ops, err := m.CreateOrUpdateOps(nil,
+	ops, err := m.CreateOrUpdateOps(ownershipOps,
 		internalIfaceModel, internalPortModel,
 		uplinkIfaceModel, uplinkPortModel,
 		bridgeModel, ovsModel)

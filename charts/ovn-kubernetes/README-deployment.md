@@ -74,6 +74,15 @@ true
 			<td>name of the cluster wide default net-attach-def, as namespace/name.</td>
 		</tr>
 		<tr>
+			<td>global.conntrackZone</td>
+			<td>int</td>
+			<td><pre lang="json">
+64000
+</pre>
+</td>
+			<td>Base conntrack zone for OVN-Kubernetes gateway OpenFlow rules (OVN_KUBERNETES_CONNTRACK_ZONE). Separate from ovn-controller allocation via ctZoneRange.</td>
+		</tr>
+		<tr>
 			<td>global.coreDNSServiceName</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -1407,6 +1416,15 @@ null
 			<td></td>
 		</tr>
 		<tr>
+			<td>ovnkube-single-node-zone.ctZoneRange</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Conntrack zone range as decimal min-max (1 <= min <= max <= 65535). Required when ovnInstanceID is set. Assign disjoint ranges to instances that share OVS.</td>
+		</tr>
+		<tr>
 			<td>ovnkube-single-node-zone.mgmtPortVFResourceName</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -1624,6 +1642,15 @@ true
 </pre>
 </td>
 			<td>tolerations for the ovnkube-node pods.</td>
+		</tr>
+		<tr>
+			<td>ovnkube-single-node-zone-dpu.ctZoneRange</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Conntrack zone range allocated by ovn-controller (decimal min-max within 1-65535). On shared OVS, reserve a separate range for each stack and exclude all gateway zones.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone-dpu.dpuHostClusterK8sSkipTLSVerify</td>

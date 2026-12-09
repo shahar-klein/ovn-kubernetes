@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -255,7 +256,7 @@ func TestDefaultOVSBridgeResolverResolvesSmartNICRepresentor(t *testing.T) {
 // newDPUBridgeResolverHarness models a BlueField style DPU: br-host carries the
 // host PF representor that backs the default gateway bridge, br-vm carries host
 // VF representors, and br-int is the OVN integration bridge.
-func newDPUBridgeResolverHarness(t *testing.T) defaultOVSBridgeResolver {
+func newDPUBridgeResolverHarness(t *testing.T, externalIDs map[string]string) defaultOVSBridgeResolver {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	t.Cleanup(func() {
@@ -263,7 +264,7 @@ func newDPUBridgeResolverHarness(t *testing.T) defaultOVSBridgeResolver {
 	})
 
 	ovsData := []libovsdbtest.TestData{
-		&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"br-int-uuid", "br-host-uuid", "br-vm-uuid"}},
+		&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"br-int-uuid", "br-host-uuid", "br-vm-uuid"}, ExternalIDs: externalIDs},
 		&vswitchd.Bridge{UUID: "br-int-uuid", Name: "br-int", Ports: []string{"mp0-port-uuid"}},
 		&vswitchd.Port{UUID: "mp0-port-uuid", Name: "ovn-k8s-mp0", Interfaces: []string{"mp0-iface-uuid"}},
 		&vswitchd.Interface{UUID: "mp0-iface-uuid", Name: "ovn-k8s-mp0"},
@@ -381,9 +382,9 @@ func TestResolveByHostMACSucceeds(t *testing.T) {
 			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-			resolver := newDPUBridgeResolverHarness(t)
+			resolver := newDPUBridgeResolverHarness(t, nil)
 
-			bridgeName, err := resolver.ResolveByHostMAC(ovntest.MustParseMAC(tt.hostMAC), "node-a")
+			bridgeName, err := resolver.ResolveByHostMAC(ovntest.MustParseMAC(tt.hostMAC), "node-a", sets.New("br-int"))
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "resolving the host MAC of the %s must succeed", tt.name)
 			g.Expect(bridgeName).To(gomega.Equal(tt.expectedBridge), tt.description)
 		})
@@ -430,7 +431,7 @@ func TestResolveByHostMACFallsBackToSriovnetForPF(t *testing.T) {
 		Return(ovntest.MustParseMAC(dpuHostPFMAC), nil)
 
 	bridgeName, err := (defaultOVSBridgeResolver{ovsClient: ovsClient}).
-		ResolveByHostMAC(ovntest.MustParseMAC(dpuHostPFMAC), "node-a")
+		ResolveByHostMAC(ovntest.MustParseMAC(dpuHostPFMAC), "node-a", sets.New("br-int"))
 	g.Expect(err).NotTo(gomega.HaveOccurred(),
 		"PF resolution must fall back to sriovnet when devlink reports no function attributes")
 	g.Expect(bridgeName).To(gomega.Equal("br-host"), "the PF representor resolved via the fallback is attached to br-host")
@@ -441,12 +442,79 @@ func TestResolveByHostMACReportsBridgeNotFound(t *testing.T) {
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 	config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-	resolver := newDPUBridgeResolverHarness(t)
+	resolver := newDPUBridgeResolverHarness(t, nil)
 
-	_, err := resolver.ResolveByHostMAC(ovntest.MustParseMAC("02:00:00:00:00:99"), "node-a")
+	_, err := resolver.ResolveByHostMAC(ovntest.MustParseMAC("02:00:00:00:00:99"), "node-a", sets.New("br-int"))
 	g.Expect(err).To(gomega.HaveOccurred(), "a host MAC no representor peers with must not resolve to a bridge")
 	g.Expect(discoveryReason(err)).To(gomega.Equal(uplinkv1alpha1.UplinkStateReasonBridgeNotFound),
 		"the total miss must surface as BridgeNotFound")
+}
+
+func TestUplinkDiscoveryExcludesPeerIntegrationBridge(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		mode          string
+		hostFunction  *uplinkv1alpha1.HostFunction
+		mac           string
+		failureReason string
+	}{
+		{
+			name:          "DPU host function on peer bridge",
+			mode:          ovntypes.NodeModeDPU,
+			hostFunction:  &uplinkv1alpha1.HostFunction{PFID: 0},
+			mac:           dpuHostPFMAC,
+			failureReason: uplinkv1alpha1.UplinkStateReasonBridgeInvalid,
+		},
+		{
+			name:          "DPU MAC only on peer bridge",
+			mode:          ovntypes.NodeModeDPU,
+			mac:           dpuHostPFMAC,
+			failureReason: uplinkv1alpha1.UplinkStateReasonBridgeNotFound,
+		},
+		{
+			name: "DPU MAC on external bridge",
+			mode: ovntypes.NodeModeDPU,
+			mac:  dpuHostVF7MAC,
+		},
+		{
+			name:          "host interface names peer bridge",
+			mode:          ovntypes.NodeModeFull,
+			failureReason: uplinkv1alpha1.UplinkStateReasonBridgeInvalid,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = tt.mode
+			resolver := newDPUBridgeResolverHarness(t, map[string]string{
+				"ovn-remote-full-node-a": "unix:/var/run/ovn/full-node-a/ovnsb_db.sock",
+				"ovn-bridge-full-node-a": "br-host",
+			})
+			hostInterface := "eth0"
+			if tt.mode == ovntypes.NodeModeFull {
+				hostInterface = "br-host"
+			}
+			state := newHostResolvedUplinkState("blue.node-a", "blue", "node-a", hostInterface)
+			state.Status.HostFunction = tt.hostFunction
+			state.Status.MACAddress = uplinkv1alpha1.MACAddress(tt.mac)
+			controller, client := newTestController(t, fakeHostDiscoverer{state: newStatusTestHostState()}, resolver,
+				newNode("node-a", map[string]string{"role": "blue"}), newUplink("blue", "role", "blue", hostInterface), state)
+
+			err := controller.reconcileUplinkState(state.Name)
+			state = getUplinkState(g, client, state.Name)
+			resolved := meta.FindStatusCondition(state.Status.Conditions, uplinkv1alpha1.UplinkStateConditionResolved)
+			g.Expect(resolved).NotTo(gomega.BeNil())
+			if tt.failureReason != "" {
+				g.Expect(err).To(gomega.HaveOccurred())
+				g.Expect(resolved.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(resolved.Reason).To(gomega.Equal(tt.failureReason))
+				return
+			}
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(resolved.Status).To(gomega.Equal(metav1.ConditionTrue))
+			g.Expect(state.Status.OVSBridge).To(gomega.Equal(&uplinkv1alpha1.OVSBridgeStatus{Name: "br-vm"}))
+		})
+	}
 }
 
 func TestResolveByHostFunctionSucceeds(t *testing.T) {
@@ -485,7 +553,7 @@ func TestResolveByHostFunctionSucceeds(t *testing.T) {
 			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-			resolver := newDPUBridgeResolverHarness(t)
+			resolver := newDPUBridgeResolverHarness(t, nil)
 
 			bridgeName, err := resolver.ResolveByHostFunction(
 				tt.details, ovntest.MustParseMAC(tt.hostMAC), "node-a")
@@ -536,7 +604,7 @@ func TestResolveByHostFunctionReportsBridgeNotFound(t *testing.T) {
 			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-			resolver := newDPUBridgeResolverHarness(t)
+			resolver := newDPUBridgeResolverHarness(t, nil)
 
 			_, err := resolver.ResolveByHostFunction(
 				tt.details, ovntest.MustParseMAC(tt.hostMAC), "node-a")
@@ -552,7 +620,7 @@ func TestBridgeUplinkIgnoresHostRepresentorsOnDPU(t *testing.T) {
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 	config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-	resolver := newDPUBridgeResolverHarness(t)
+	resolver := newDPUBridgeResolverHarness(t, nil)
 
 	// br-vm holds the physical port p1 plus two VF representors, all
 	// system-type in OVS. Without filtering out the representors the uplink
@@ -2139,17 +2207,47 @@ func TestOVSBridgeEventsRediscoverUplinkStates(t *testing.T) {
 	controller.ovsEventsActive.Store(true)
 
 	// Bridge additions and deletions rediscover this node's UplinkStates.
-	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brblue"})
-	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brred"})
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, nil, &vswitchd.Bridge{Name: "brblue"})
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brred"}, nil)
 	g.Expect(reconciler.Reconciles).To(gomega.Equal([]string{"ReconcileAll", "ReconcileAll"}))
 
 	// Other tables are ignored.
-	controller.handleOVSBridgeEvent(vswitchd.PortTable, &vswitchd.Port{Name: "brblue"})
+	controller.handleOVSBridgeEvent(vswitchd.PortTable, nil, &vswitchd.Port{Name: "brblue"})
 	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
 
 	// Events after Stop are ignored.
 	controller.ovsEventsActive.Store(false)
-	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brblue"})
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, nil, &vswitchd.Bridge{Name: "brblue"})
+	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
+}
+
+func TestIntegrationBridgeAssignmentUpdates(t *testing.T) {
+	g := gomega.NewWithT(t)
+	controller, _ := newTestController(t, nil, nil)
+	reconciler := controller.uplinkStateController.(*controllerutil.FakeController)
+	controller.ovsEventsActive.Store(true)
+
+	before := &vswitchd.OpenvSwitch{ExternalIDs: map[string]string{
+		"ovn-remote-full-node-a": "unix:/var/run/ovn/full-node-a/ovnsb_db.sock",
+	}}
+	after := &vswitchd.OpenvSwitch{ExternalIDs: map[string]string{
+		"ovn-remote-full-node-a":   "unix:/var/run/ovn/full-node-a/ovnsb_db.sock",
+		"ovn-bridge-full-node-a":   "fabric-a",
+		"ovn-bridge":               "main-int",
+		"ovn-bridge-mappings":      "physnet:br-ex",
+		"ovn-bridge-datapath-type": "system",
+	}}
+	g.Expect(integrationBridgeNames(before.ExternalIDs).Has("br-int")).To(gomega.BeTrue())
+	g.Expect(integrationBridgeNames(after.ExternalIDs)).To(gomega.Equal(sets.New(util.GetOVSIntegrationBridgeName(), "main-int", "fabric-a")))
+	controller.handleOVSBridgeEvent(vswitchd.OpenvSwitchTable, before, after)
+	controller.handleOVSBridgeEvent(vswitchd.OpenvSwitchTable, after, before)
+	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
+
+	mappingUpdate := &vswitchd.OpenvSwitch{ExternalIDs: map[string]string{
+		"ovn-remote-full-node-a": before.ExternalIDs["ovn-remote-full-node-a"],
+		"ovn-bridge-mappings":    "blue:br-blue",
+	}}
+	controller.handleOVSBridgeEvent(vswitchd.OpenvSwitchTable, before, mappingUpdate)
 	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
 }
 
@@ -2239,6 +2337,10 @@ func (r failingBridgeResolver) fail() error {
 	return err
 }
 
+func (r failingBridgeResolver) IntegrationBridges() (sets.Set[string], error) {
+	return nil, r.fail()
+}
+
 func (r failingBridgeResolver) Resolve(string) (string, error) {
 	return "", r.fail()
 }
@@ -2247,7 +2349,7 @@ func (r failingBridgeResolver) ResolveByHostFunction(*uplinkv1alpha1.HostFunctio
 	return "", r.fail()
 }
 
-func (r failingBridgeResolver) ResolveByHostMAC(net.HardwareAddr, string) (string, error) {
+func (r failingBridgeResolver) ResolveByHostMAC(net.HardwareAddr, string, sets.Set[string]) (string, error) {
 	return "", r.fail()
 }
 
@@ -2269,6 +2371,10 @@ type fakeBridgeResolver struct {
 	hostFunctionErr        error
 }
 
+func (r fakeBridgeResolver) IntegrationBridges() (sets.Set[string], error) {
+	return integrationBridgeNames(nil), nil
+}
+
 func (r fakeBridgeResolver) Resolve(_ string) (string, error) {
 	return r.bridgeName, r.err
 }
@@ -2283,7 +2389,7 @@ func (r fakeBridgeResolver) ResolveByHostFunction(_ *uplinkv1alpha1.HostFunction
 	return r.bridgeName, r.err
 }
 
-func (r fakeBridgeResolver) ResolveByHostMAC(_ net.HardwareAddr, _ string) (string, error) {
+func (r fakeBridgeResolver) ResolveByHostMAC(_ net.HardwareAddr, _ string, _ sets.Set[string]) (string, error) {
 	return r.bridgeName, r.err
 }
 
@@ -2314,7 +2420,7 @@ func TestResolveByHostFunctionWithUnverifiablePeerMAC(t *testing.T) {
 			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
 
-			resolver := newDPUBridgeResolverHarness(t)
+			resolver := newDPUBridgeResolverHarness(t, nil)
 
 			bridgeName, err := resolver.ResolveByHostFunction(
 				tt.details, ovntest.MustParseMAC(dpuHostVF0MAC), "node-a")

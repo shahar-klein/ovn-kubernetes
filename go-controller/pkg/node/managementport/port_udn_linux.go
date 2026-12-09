@@ -367,16 +367,17 @@ func syncUDNManagementPort(cfg *udnManagementPortConfig, mgmtIfName string, mpde
 // STEP3: enables IPv4 forwarding on the interface if the network has a v4 subnet
 func (mp *udnManagementPortOVS) create() error {
 	// STEP1
+	bridgeName := util.GetOVSIntegrationBridgeName()
 	stdout, stderr, err := util.RunOVSVsctl(
-		"--", "--may-exist", "add-port", "br-int", mp.ifName,
+		"--", "--may-exist", "add-port", bridgeName, mp.ifName,
 		"--", "set", "interface", mp.ifName, fmt.Sprintf("mac=\"%s\"", mp.mpMAC.String()),
 		"type=internal", "mtu_request="+fmt.Sprintf("%d", mp.MTU()),
 		"external-ids:iface-id="+mp.GetNetworkScopedK8sMgmtIntfName(mp.nodeName),
 		"external-ids:"+fmt.Sprintf("%s=%s", types.NetworkExternalID, mp.GetNetworkName()),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to add port to br-int for network %s, stdout: %q, stderr: %q, error: %w",
-			mp.GetNetworkName(), stdout, stderr, err)
+		return fmt.Errorf("failed to add port to %s for network %s, stdout: %q, stderr: %q, error: %w",
+			bridgeName, mp.GetNetworkName(), stdout, stderr, err)
 	}
 	klog.V(3).Infof("Added OVS management port interface %s for network %s", mp.ifName, mp.GetNetworkName())
 

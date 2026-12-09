@@ -68,8 +68,10 @@ const (
 	GWRouterToExtSwitchPrefix  = "rtoe-"
 	EgressGWSwitchPrefix       = "exgw-"
 	PatchPortPrefix            = "patch-"
-	PatchPortSuffix            = "-to-br-int"
 	MACVRFPortPrefix           = "macvrf-"
+
+	// OVNOpenFlowProbeExternalID is shared by controllers on the same OVS database.
+	OVNOpenFlowProbeExternalID = "ovn-bridge-remote-probe-interval"
 
 	// types.OVNLayer2Switch is the name of layer2 topology switch
 	OVNLayer2Switch = "ovn_layer2_switch"
@@ -288,6 +290,9 @@ const (
 	// used for cross-network service connectivity. Each CNC gets its own LBG
 	// so that overlapping CNCs don't interfere with each other's cleanup.
 	NetworkConnectServiceLBGroupPrefix = "cnc_svc_"
+
+	// GatewayBridgeOwnerExternalID is shared by all instances; its value is the owning chassis.
+	GatewayBridgeOwnerExternalID = "ovn-k8s-gateway-owner"
 
 	// lagacy key for network name external-id
 	LegacyNetworkExternalID = "network_name"

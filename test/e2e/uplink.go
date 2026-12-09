@@ -3496,12 +3496,12 @@ func incrementUplinkIP(ip net.IP) {
 }
 
 // expectSingleUplinkLocalnetPort asserts that the CUDN's external switch on
-// nodeName carries exactly one localnet port and OVS exactly one br-int patch
-// port for the network, both belonging to bridgeName. Both names embed the
-// bridge, so a bridge change must replace them: ovn-controller forwards
-// through a single localnet port per datapath, and a leftover from the
-// previous bridge keeps egress on a patch port that the replacement bridge's
-// flows do not handle.
+// nodeName carries exactly one localnet port and OVS exactly one patch port
+// to the deployed integration bridge, both belonging to bridgeName. Both
+// names embed the bridge, so a bridge change must replace them:
+// ovn-controller forwards through a single localnet port per datapath, and
+// a leftover from the previous bridge keeps egress on a patch port that the
+// replacement bridge's flows do not handle.
 func expectSingleUplinkLocalnetPort(f *framework.Framework, nodeName, cudnName, bridgeName string) {
 	ginkgo.GinkgoHelper()
 
@@ -3510,10 +3510,19 @@ func expectSingleUplinkLocalnetPort(f *framework.Framework, nodeName, cudnName, 
 	ovsPod, ok := ovsPods[nodeName]
 	gomega.Expect(ok).To(gomega.BeTrue(), "expected an ovnkube-node pod on node %s", nodeName)
 
+	// Resolve the bridge from the deployed pod's settings, as ovnkube.sh does.
+	// The E2E process does not load the node's OVN instance configuration.
+	out, err := e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name,
+		`printf '%s' "${OVN_BRIDGE_NAME:-br-${OVN_INSTANCE_ID:-int}}"`)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "expected to read the deployed integration bridge on node %s", nodeName)
+	integrationBridge := strings.TrimSpace(out)
+	gomega.Expect(integrationBridge).NotTo(gomega.BeEmpty(), "expected a nonempty deployed integration bridge on node %s", nodeName)
+
 	networkName := ovntypes.CUDNPrefix + cudnName
 	scopedNode := util.GetUserDefinedNetworkPrefix(networkName) + nodeName
 	expectedLocalnet := util.GetExtPortName(bridgeName, scopedNode)
-	expectedPatch := util.GetPatchPortName(bridgeName, scopedNode)
+	expectedPatch := ovntypes.PatchPortPrefix + expectedLocalnet + "-to-" + integrationBridge
+	patchSuffix := "_" + scopedNode + "-to-" + integrationBridge
 
 	gomega.Eventually(func() error {
 		out, err := e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name, fmt.Sprintf(
@@ -3526,15 +3535,20 @@ func expectSingleUplinkLocalnetPort(f *framework.Framework, nodeName, cudnName, 
 			return fmt.Errorf("network %s on node %s has localnet ports %v, expected exactly [%s]",
 				networkName, nodeName, got, expectedLocalnet)
 		}
-		out, err = e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name, fmt.Sprintf(
-			"ovs-vsctl --timeout=15 --bare --columns=name find interface type=patch | grep -F -- '_%s%s' || true",
-			scopedNode, ovntypes.PatchPortSuffix))
+		out, err = e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name,
+			"ovs-vsctl --timeout=15 --bare --columns=name find interface type=patch")
 		if err != nil {
 			return err
 		}
-		if got := strings.Fields(out); len(got) != 1 || got[0] != expectedPatch {
-			return fmt.Errorf("network %s on node %s has br-int patch ports %v, expected exactly [%s]",
-				networkName, nodeName, got, expectedPatch)
+		var patchPorts []string
+		for _, name := range strings.Fields(out) {
+			if strings.HasSuffix(name, patchSuffix) {
+				patchPorts = append(patchPorts, name)
+			}
+		}
+		if got := patchPorts; len(got) != 1 || got[0] != expectedPatch {
+			return fmt.Errorf("network %s on node %s has patch ports to %s %v, expected exactly [%s]",
+				networkName, nodeName, integrationBridge, got, expectedPatch)
 		}
 		return nil
 	}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),

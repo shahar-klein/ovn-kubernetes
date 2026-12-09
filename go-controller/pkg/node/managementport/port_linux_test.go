@@ -428,11 +428,10 @@ func testManagementPortDPU(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.
 	}
 
 	fexec.AddFakeCmdsNoOutputNoError([]string{
-		"ovs-vsctl --timeout=15 --no-headings --data bare --format csv --columns type,name find Interface name=" + mgtPort,
 		"ovs-vsctl --timeout=15 --if-exists get bridge br-int datapath_type",
 		fmt.Sprintf("ovs-vsctl --timeout=15 -- --may-exist add-port br-int %s -- set interface %s "+
-			"external-ids:iface-id=%s external-ids:%s=%s external-ids:ovn-orig-mgmt-port-rep-name=%s",
-			mgtPort, mgtPort, "k8s-"+nodeName, types.OvnManagementPortNameExternalID, types.K8sMgmtIntfName, mgmtPortNetdev),
+			"external-ids:iface-id=%s external-ids:%s=%s",
+			mgmtPortNetdev, mgmtPortNetdev, "k8s-"+nodeName, types.OvnManagementPortNameExternalID, types.K8sMgmtIntfName),
 	})
 
 	err := util.SetExec(fexec)
@@ -498,7 +497,7 @@ func testManagementPortDPU(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.
 		Expect(err).NotTo(HaveOccurred())
 		defer close(stop)
 		Eventually(func(g Gomega) {
-			l, err := netlink.LinkByName(mgtPort)
+			l, err := netlink.LinkByName(mgmtPortNetdev)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(l.Attrs().MTU).To(Equal(mtu))
 			g.Expect(l.Attrs().Flags & net.FlagUp).To(Equal(net.FlagUp))
@@ -1478,6 +1477,7 @@ var _ = Describe("Management Port tests", func() {
 			Expect(mgmtPortImpl.ports[representorPort]).ToNot(BeNil())
 			repImpl := mgmtPortImpl.ports[representorPort].(*managementPortRepresentor)
 			Expect(repImpl.repDevName).To(Equal(rep))
+			Expect(repImpl.ifName).To(Equal(rep))
 		})
 		It("Creates managementPortNetdev for dpu-host using device ID from node annotation", func() {
 			config.OvnKubeNode.Mode = types.NodeModeDPUHost
@@ -1536,6 +1536,7 @@ var _ = Describe("Management Port tests", func() {
 			Expect(netdevImpl.deviceID).To(Equal("0000:05:00.7"))
 			repImpl := mgmtPortImpl.ports[representorPort].(*managementPortRepresentor)
 			Expect(repImpl.repDevName).To(Equal(rep))
+			Expect(repImpl.ifName).To(Equal(types.K8sMgmtIntfName + "_0"))
 		})
 		It("Creates managementPortNetdev and managementPortRepresentor for full mode falling back to sysfs", func() {
 			config.OvnKubeNode.MgmtPortNetdev = netdevName
@@ -1549,6 +1550,7 @@ var _ = Describe("Management Port tests", func() {
 			Expect(netdevImpl.deviceID).To(Equal("0000:03:00.2"))
 			repImpl := mgmtPortImpl.ports[representorPort].(*managementPortRepresentor)
 			Expect(repImpl.repDevName).To(Equal(rep))
+			Expect(repImpl.ifName).To(Equal(types.K8sMgmtIntfName + "_0"))
 		})
 	})
 })

@@ -357,7 +357,7 @@ func (bnnc *BaseNodeNetworkController) addRepPort(ctx context.Context, pod *core
 		_ = bnnc.delRepPort(pod, dpuCD, vfRepName, nadKey)
 		return err
 	}
-	klog.Infof("Port %s added to bridge br-int", vfRepName)
+	klog.Infof("Port %s added to bridge %s", vfRepName, util.GetOVSIntegrationBridgeName())
 
 	// set the Pod interface's MAC address on the corresponding VF Port
 	err = util.GetSriovnetOps().SetRepresentorPeerMacAddress(vfRepName, ifInfo.MAC)
@@ -450,12 +450,13 @@ func (bnnc *BaseNodeNetworkController) delRepPort(pod *corev1.Pod, dpuCD *util.D
 		klog.Warningf("Failed to reset VF rate limits on representor port %s. %v", vfRepName, err)
 	}
 
-	// remove from br-int
+	// remove from the integration bridge
 	return wait.PollUntilContextTimeout(context.Background(), 500*time.Millisecond, 60*time.Second, true, func(_ context.Context) (bool, error) {
-		if err := ovsops.DeletePortWithInterfaces(bnnc.ovsClient, "br-int", vfRepName); err != nil {
+		bridgeName := util.GetOVSIntegrationBridgeName()
+		if err := ovsops.DeletePortWithInterfaces(bnnc.ovsClient, bridgeName, vfRepName); err != nil {
 			return false, nil
 		}
-		klog.Infof("Port %s deleted from bridge br-int", vfRepName)
+		klog.Infof("Port %s deleted from bridge %s", vfRepName, bridgeName)
 		return true, nil
 	})
 }

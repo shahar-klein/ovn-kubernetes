@@ -106,7 +106,7 @@ fi
 # OVN_METRICS_WORKER_PORT - metrics port which will be exposed by ovnkube-node (default 9410)
 # OVN_METRICS_BIND_PORT - port for the OVN metrics server to serve on (default 9410)
 # OVN_METRICS_EXPORTER_PORT - ovs-metrics exporter port (default 9310)
-# OVN_KUBERNETES_CONNTRACK_ZONE - Conntrack zone number used for openflow rules (default 64000)
+# OVN_KUBERNETES_CONNTRACK_ZONE - base of the six gateway conntrack zones (default 64000)
 # OVN_NORTHD_BACKOFF_INTERVAL - ovn northd backoff interval in ms (default 300)
 # OVN_ENABLE_SVC_TEMPLATE_SUPPORT - enable svc template support
 # OVN_ENABLE_DNSNAMERESOLVER - enable dns name resolver support
@@ -117,6 +117,11 @@ fi
 # OVNKUBE_SKIP_CTMARK_HOSTPORTS - list of tcp/udp ports of host services that must not be subjected to CT-Marking
 # OVNKUBE_SECURE_MGMT_PORT - secure the management port by ACLs. Disabled by default.
 # OVNKUBE_ENABLE_KATA_DAN - when true, enable Kata DAN config generation support
+# OVN_INSTANCE_ID - optional OVN-Kubernetes instance ID used to derive a unique local chassis name
+# OVN_BRIDGE_NAME - integration bridge name, defaults to br-${OVN_INSTANCE_ID} for named instances; at most 15 ASCII letters, digits, '_', '.', or '-'
+# OVN_CT_ZONE_RANGE - decimal min-max range (1 <= min <= max <= 65535), required for ovn-controller when OVN_INSTANCE_ID is set
+# OVN_VTEP_IFACE - optional interface used to derive OVN_ENCAP_IP when it is not explicitly set
+#                  prefers a global-scope IPv4 address, falling back to a usable global-scope IPv6 address
 
 # The argument to the command is the operation to be performed
 # ovn-controller ovn-node display display_env ovn_debug
@@ -124,6 +129,81 @@ fi
 cmd=${1:-""}
 
 bracketify() { case "$1" in *:*) echo "[$1]" ;; *) echo "$1" ;; esac; }
+
+sanitize_ovn_id() {
+  echo "$1" | sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^-+//; s/-+$//'
+}
+
+validate_ovn_instance_config() {
+  local bridge_name="$1" ct_zone_range="$2"
+  local LC_ALL=C
+  local bridge_pattern='^[A-Za-z0-9_.-]+$'
+  local max_bridge_length=15
+
+  if [[ -n "$bridge_name" ]] &&
+     { [[ ${#bridge_name} -gt $max_bridge_length || "$bridge_name" == "." || "$bridge_name" == ".." ]] ||
+       [[ ! "$bridge_name" =~ $bridge_pattern ]]; }; then
+    printf 'invalid OVN_BRIDGE_NAME %s: use 1-15 ASCII letters, digits, _, ., or -; . and .. are not allowed\n' "$bridge_name" >&2
+    echo "Set OVN_BRIDGE_NAME explicitly to a valid name if the derived name is invalid" >&2
+    return 1
+  fi
+
+  if [[ -n "$ct_zone_range" ]]; then
+    # Strip leading zeros in the captures and bound their length before arithmetic
+    # to avoid interpreting decimal input as octal or overflowing shell integers.
+    local range_pattern='^0*([1-9][0-9]{0,4})-0*([1-9][0-9]{0,4})$'
+    if [[ ! "$ct_zone_range" =~ $range_pattern ]] ||
+       (( BASH_REMATCH[1] > BASH_REMATCH[2] || BASH_REMATCH[2] > 65535 )); then
+      printf 'invalid OVN_CT_ZONE_RANGE %s: expected decimal min-max with 1 <= min <= max <= 65535\n' "$ct_zone_range" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+validate_ovn_db_socket_path() {
+  local LC_ALL=C
+  local socket_path="$1"
+  # Linux sockaddr_un has 108 bytes for the pathname including the terminating NUL.
+  local max_bytes=107
+  if (( ${#socket_path} > max_bytes )); then
+    printf 'OVN database socket path %s is %d bytes (maximum %d). Shorten OVN_INSTANCE_ID or the node name.\n' \
+      "$socket_path" "${#socket_path}" "$max_bytes" >&2
+    return 1
+  fi
+}
+
+external_id_key() {
+  local key="$1"
+  if [[ -n "${ovn_chassis_name}" ]]; then
+    echo "${key}-${ovn_chassis_name}"
+  else
+    echo "${key}"
+  fi
+}
+
+derive_ovn_encap_ip_from_vtep_iface() {
+  if [[ -n "${ovn_encap_ip}" || -z "${ovn_vtep_iface}" ]]; then
+    return 0
+  fi
+
+  local iface_ip
+  iface_ip=$(ip -4 addr show dev "${ovn_vtep_iface}" scope global |
+    awk '/inet / {print $2; exit}')
+
+  if [[ -z "${iface_ip}" ]]; then
+    iface_ip=$(ip -6 addr show dev "${ovn_vtep_iface}" scope global \
+      -tentative -dadfailed -deprecated -temporary |
+      awk '/inet6 / {print $2; exit}')
+  fi
+
+  if [[ -z "${iface_ip}" ]]; then
+    echo "failed to get OVN encap IP from interface ${ovn_vtep_iface}" >&2
+    exit 1
+  fi
+
+  ovn_encap_ip=${iface_ip%%/*}
+}
 
 # ovn daemon log levels
 ovn_loglevel_northd=${OVN_LOGLEVEL_NORTHD:-"-vconsole:info"}
@@ -187,6 +267,18 @@ ovn_northd_opts=${OVN_NORTHD_OPTS:-""}
 
 # ovn-controller
 ovn_controller_opts=${OVN_CONTROLLER_OPTS:-""}
+ovn_instance_id=${OVN_INSTANCE_ID:-""}
+ovn_chassis_name=""
+ovn_bridge_name=${OVN_BRIDGE_NAME:-""}
+ovn_ct_zone_range=${OVN_CT_ZONE_RANGE:-""}
+
+# Validate the derived name unchanged so long or invalid IDs require an explicit bridge.
+if [[ -n "$ovn_instance_id" && -z "$ovn_bridge_name" ]]; then
+  ovn_bridge_name="br-${ovn_instance_id}"
+fi
+
+# ovn-controller consumes these settings without going through Go config validation.
+validate_ovn_instance_config "$ovn_bridge_name" "$ovn_ct_zone_range" || exit 1
 
 # set the log level for ovnkube
 ovnkube_loglevel=${OVNKUBE_LOGLEVEL:-4}
@@ -396,7 +488,8 @@ ovnkube_config_duration_enable=${OVNKUBE_CONFIG_DURATION_ENABLE:-false}
 ovnkube_metrics_scale_enable=${OVNKUBE_METRICS_SCALE_ENABLE:-false}
 # OVN_ENCAP_IP - encap IP to be used for OVN traffic on the node
 ovn_encap_ip=${OVN_ENCAP_IP:-}
-# OVN_KUBERNETES_CONNTRACK_ZONE - conntrack zone number used for openflow rules (default 64000)
+# OVN_VTEP_IFACE - interface to derive OVN_ENCAP_IP from when OVN_ENCAP_IP is not set
+ovn_vtep_iface=${OVN_VTEP_IFACE:-}
 ovn_conntrack_zone=${OVN_KUBERNETES_CONNTRACK_ZONE:-64000}
 
 ovn_ex_gw_network_interface=${OVN_EX_GW_NETWORK_INTERFACE:-}
@@ -441,12 +534,27 @@ ovn_disable_requestedchassis=${OVN_DISABLE_REQUESTEDCHASSIS:-true}
 # Only the DPU side runs an OVS holding this key (ovnkube-init.sh sets it there), and this
 # runs before any ovs_ready gate, so never query OVS from a dpu-host.
 ovn_k8s_node=
-if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
+# Keep the legacy host override for unnamed stacks. A named full-mode stack
+# must not adopt host metadata belonging to a DPU-mode peer sharing OVS.
+if [[ ${ovnkube_node_mode} != "dpu-host" &&
+      ( -z ${ovn_instance_id} || ${ovnkube_node_mode} == "dpu" ) ]]; then
   ovn_k8s_node=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:host-k8s-nodename | tr -d '\"')
   if [[ ! -z $ovn_k8s_node ]]; then
     echo "host-k8s-nodename is set, overriding K8S_NODE with $ovn_k8s_node"
     K8S_NODE=$ovn_k8s_node
   fi
+fi
+
+if [[ -n "${ovn_instance_id}" ]]; then
+  ovn_instance_id=$(sanitize_ovn_id "${ovn_instance_id}")
+  if [[ -z "${ovn_instance_id}" ]]; then
+    echo "OVN_INSTANCE_ID must contain at least one valid character. Exiting..."
+    exit 1
+  fi
+  ovn_chassis_name=$(sanitize_ovn_id "${ovn_instance_id}-${K8S_NODE:-${ovn_pod_host}}")
+fi
+if [[ -n "${ovn_chassis_name}" ]]; then
+  ovn_controller_opts="--ovn-controller-system-id=${ovn_chassis_name} ${ovn_controller_opts}"
 fi
 
 # OVNKUBE_SECURE_MGMT_PORT - enable secure management port
@@ -540,6 +648,37 @@ fi
 OVS_RUNDIR=/var/run/openvswitch
 OVS_LOGDIR=/var/log/openvswitch
 
+# ovn-ctl consumes OVN_DBDIR when creating and starting the local databases.
+# Keep the legacy location for the default instance and isolate named instances.
+OVN_DBDIR="${OVN_ETCDIR}"
+if [[ -n "${ovn_chassis_name}" ]]; then
+  OVN_DBDIR="${OVN_DBDIR}/${ovn_chassis_name}"
+fi
+
+if [[ -n "${ovn_chassis_name}" ]]; then
+  OVN_RUNDIR="${OVN_RUNDIR}/${ovn_chassis_name}"
+  # The Go client dials these paths directly. The NB and SB socket names are the same length.
+  validate_ovn_db_socket_path "${OVN_RUNDIR}/ovnnb_db.sock" || exit 1
+  OVN_LOGDIR="${OVN_LOGDIR}/${ovn_chassis_name}"
+  ovnkubelogdir="${ovnkubelogdir}/${ovn_chassis_name}"
+  mkdir -p "${OVN_RUNDIR}" "${OVN_LOGDIR}"
+fi
+export OVN_RUNDIR OVN_LOGDIR OVN_ETCDIR OVN_DBDIR OVS_RUNDIR OVS_LOGDIR
+
+ovn_instance_opts="--conntrack-zone=${ovn_conntrack_zone}"
+ovn_instance_opts+=" --nb-db-location=${OVN_DBDIR}/ovnnb_db.db"
+ovn_instance_opts+=" --sb-db-location=${OVN_DBDIR}/ovnsb_db.db"
+if [[ -n "${ovn_chassis_name}" ]]; then
+  ovn_instance_opts+=" --ovn-chassis-name=${ovn_chassis_name}"
+  ovn_instance_opts+=" --nb-run-dir=${OVN_RUNDIR}/ --sb-run-dir=${OVN_RUNDIR}/"
+fi
+if [[ -n "${ovn_bridge_name}" ]]; then
+  ovn_instance_opts+=" --ovn-bridge-name=${ovn_bridge_name}"
+fi
+if [[ -n "${ovn_ct_zone_range}" ]]; then
+  ovn_instance_opts+=" --ct-zone-range=${ovn_ct_zone_range}"
+fi
+
 # =========================================
 
 setup_ovs_permissions() {
@@ -547,7 +686,9 @@ setup_ovs_permissions() {
     chown -R ${ovs_user_id} /etc/openvswitch
     chown -R ${ovs_user_id} ${OVS_RUNDIR}
     chown -R ${ovs_user_id} ${OVS_LOGDIR}
-    chown -R ${ovs_user_id} ${OVN_ETCDIR}
+    mkdir -p "${OVN_DBDIR}" 2>/dev/null || true
+    chown -R ${ovs_user_id} "${OVN_ETCDIR}"
+    chown -R ${ovs_user_id} "${OVN_DBDIR}"
     chown -R ${ovs_user_id} ${OVN_RUNDIR}
     chown -R ${ovs_user_id} ${OVN_LOGDIR}
   fi
@@ -668,22 +809,23 @@ ovs_ready() {
 get_bridge_name_for_physnet() {
       local physnet="$1"
       local mappings
-      mappings=$(ovs-vsctl --if-exists get open_vswitch . external_ids:ovn-bridge-mappings)
+      mappings=$(ovs-vsctl --if-exists get open_vswitch . external_ids:$(external_id_key ovn-bridge-mappings))
       # Extract bridge name after physnet: and before next comma (or end)
       # regex matches zero or more non-comma characters
       # cut on colon and return field number 2
       echo "$mappings" | tr -d "\"" | grep -o "$physnet:[^,]*" | cut -d: -f2
 }
 
-# Adds drop flows for GARPs on patch port to br-int for specified bridge.
+# Adds drop flows for GARPs on the patch port to this instance's integration bridge.
 add_garp_drop_flow() {
     local bridge="$1"
     local cookie="0x0305"
     local priority="498"
-    # if bridge exists, and the patch port is created, we expect to add at least one flow to a patch port ending in to-br-int.
+    local integration_bridge="${ovn_bridge_name:-br-int}"
+    # If the bridge and patch port exist, add the flow to the port ending in the configured integration bridge.
     # FIXME: can we generate the exact name. Its possible we add these flows to the incorrect port when selecting on substring
     for port_name in $(ovs-vsctl list-ports $bridge); do
-        if [[ "$port_name" == *to-br-int ]]; then
+        if [[ "$port_name" == *"-to-${integration_bridge}" ]]; then
             local of_port=$(ovs-vsctl get interface $port_name ofport)
             ovs-ofctl add-flow $bridge "cookie=$cookie,table=0,priority=$priority,in_port=$of_port,arp,arp_op=1,actions=drop" > /dev/null
             break
@@ -783,6 +925,7 @@ check_health() {
 }
 
 get_gw_options() {
+  # Named instances read only their own provisioning metadata.
   # Build a map from the existing gateway options and overlay any ovn-gw-*
   # values from OVS external_ids. This preserves global options while allowing
   # node-local OVS settings to override/add gateway parameters.
@@ -800,19 +943,19 @@ get_gw_options() {
   done
 
   # get the gateway interface
-  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-gw-interface | tr -d \")
+  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-gw-interface) | tr -d \")
   if [[ -n ${value} ]]; then
     gw_opts_map["--gateway-interface"]="${value}"
   fi
 
   # get the gateway nexthop
-  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-gw-nexthop | tr -d \")
+  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-gw-nexthop) | tr -d \")
   if [[ -n ${value} ]]; then
     gw_opts_map["--gateway-nexthop"]="${value}"
   fi
 
   # get the gateway vlanid
-  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-gw-vlanid | tr -d \")
+  value=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-gw-vlanid) | tr -d \")
   if [[ -n ${value} ]]; then
     gw_opts_map["--gateway-vlanid"]="${value}"
   fi
@@ -831,7 +974,7 @@ get_gw_options() {
   if [[ ${ovnkube_node_mode} == "dpu" ]]; then
     # this is only required if the DPU and DPU Host are in different subnets
     if [[ ${ovn_gateway_router_subnet} == "" ]]; then
-      ovn_gateway_router_subnet=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-gw-router-subnet | tr -d \")
+      ovn_gateway_router_subnet=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-gw-router-subnet) | tr -d \")
     fi
   fi
 
@@ -909,6 +1052,11 @@ display_env() {
   echo OVS_OPTIONS ${ovs_options}
   echo OVN_NORTHD_OPTS ${ovn_northd_opts}
   echo OVN_CONTROLLER_OPTS ${ovn_controller_opts}
+  echo OVN_INSTANCE_ID ${ovn_instance_id}
+  echo OVN_BRIDGE_NAME ${ovn_bridge_name}
+  echo OVN_CT_ZONE_RANGE ${ovn_ct_zone_range}
+  echo OVN_RUNDIR ${OVN_RUNDIR}
+  echo OVN_DBDIR ${OVN_DBDIR}
   echo OVN_LOGLEVEL_CONTROLLER ${ovn_loglevel_controller}
   echo OVN_GATEWAY_MODE ${ovn_gateway_mode}
   echo OVN_GATEWAY_OPTS ${ovn_gateway_opts}
@@ -920,6 +1068,7 @@ display_env() {
   echo OVN_DAEMONSET_VERSION ${ovn_daemonset_version}
   echo OVNKUBE_NODE_MODE ${ovnkube_node_mode}
   echo OVN_ENCAP_IP ${ovn_encap_ip}
+  echo OVN_VTEP_IFACE ${ovn_vtep_iface}
   echo OVN_KUBERNETES_CONNTRACK_ZONE ${ovn_conntrack_zone}
   echo ovnkube.sh version ${ovnkube_version}
   echo OVN_HOST_NETWORK_NAMESPACE ${ovn_host_network_namespace}
@@ -927,6 +1076,7 @@ display_env() {
 
 ovn_debug() {
   wait_for_event attempts=3 local_dbs_ready
+  local integration_bridge="${ovn_bridge_name:-br-int}"
 
   # get ovs/ovn info from the node for debug purposes (uses local NB/SB unix sockets)
   echo "=========== ovn_debug   hostname: ${ovn_pod_host} ============="
@@ -942,14 +1092,14 @@ ovn_debug() {
   echo "=========== ovs-vsctl show ============="
   ovs-vsctl show
   echo " "
-  echo "=========== ovs-ofctl -O OpenFlow13 dump-ports br-int ============="
-  ovs-ofctl -O OpenFlow13 dump-ports br-int
+  echo "=========== ovs-ofctl -O OpenFlow13 dump-ports ${integration_bridge} ============="
+  ovs-ofctl -O OpenFlow13 dump-ports "${integration_bridge}"
   echo " "
-  echo "=========== ovs-ofctl -O OpenFlow13 dump-ports-desc br-int ============="
-  ovs-ofctl -O OpenFlow13 dump-ports-desc br-int
+  echo "=========== ovs-ofctl -O OpenFlow13 dump-ports-desc ${integration_bridge} ============="
+  ovs-ofctl -O OpenFlow13 dump-ports-desc "${integration_bridge}"
   echo " "
-  echo "=========== ovs-ofctl dump-flows br-int ============="
-  ovs-ofctl dump-flows br-int
+  echo "=========== ovs-ofctl dump-flows ${integration_bridge} ============="
+  ovs-ofctl dump-flows "${integration_bridge}"
   echo " "
   echo "=========== ovn-sbctl show ============="
   ovn-sbctl show
@@ -1541,6 +1691,7 @@ ovnkube-controller() {
     ${ovnkube_config_file_flag} \
     ${ovn_acl_logging_rate_limit_flag} \
     ${ovn_enable_svc_template_support_flag} \
+    ${ovn_instance_opts} \
     ${ovn_observ_enable_flag} \
     ${ovnkube_config_duration_enable_flag} \
     ${ovnkube_local_cert_flags} \
@@ -1570,7 +1721,7 @@ ovnkube-controller() {
     --logfile-maxage=${ovnkube_logfile_maxage} \
     --logfile-maxbackups=${ovnkube_logfile_maxbackups} \
     --logfile-maxsize=${ovnkube_logfile_maxsize} \
-    --logfile /var/log/ovn-kubernetes/ovnkube-controller.log \
+    --logfile "${ovnkubelogdir}/ovnkube-controller.log" \
     --loglevel=${ovnkube_loglevel} \
     --metrics-bind-address ${ovnkube_controller_metrics_bind_address} \
     ${ovnkube_controller_pprof_port_flag} \
@@ -1651,7 +1802,7 @@ ovnkube-controller-with-node() {
   echo "hybrid_overlay_flags=${hybrid_overlay_flags}"
 
   OVN_NODE_PORT="--nodeport"
-  ovn_node_port=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-k8s-node-port | tr -d '\"')
+  ovn_node_port=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-k8s-node-port) | tr -d '\"')
   if [[ $? == 0 && "${ovn_node_port}" == "false" ]]; then
     OVN_NODE_PORT=""
   fi
@@ -1856,14 +2007,16 @@ ovnkube-controller-with-node() {
 
   egress_interface=
   if [[ -n ${ovn_ex_gw_network_interface} ]]; then
-      egress_interface="--exgw-interface ${ovn_ex_gw_network_interface}"
+    egress_interface="--exgw-interface ${ovn_ex_gw_network_interface}"
   fi
+
+  derive_ovn_encap_ip_from_vtep_iface
 
   ovn_encap_ip_flag=
   if [[ ${ovn_encap_ip} != "" ]]; then
     ovn_encap_ip_flag="--encap-ip=${ovn_encap_ip}"
   else
-    ovn_encap_ip=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-encap-ip)
+    ovn_encap_ip=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-encap-ip))
     if [[ $? == 0 ]]; then
       ovn_encap_ip=$(echo ${ovn_encap_ip} | tr -d '\"')
       if [[ "${ovn_encap_ip}" != "" ]]; then
@@ -1899,7 +2052,7 @@ ovnkube-controller-with-node() {
   ovnkube_node_mgmt_port_netdev_flag=
   local_node_mgmt_port_netdev=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
-    local_node_mgmt_port_netdev=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-k8s-mp-netdev 2>/dev/null | tr -d '\"')
+    local_node_mgmt_port_netdev=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-k8s-mp-netdev) 2>/dev/null | tr -d '\"')
   fi
   if [[ -n "${local_node_mgmt_port_netdev}" ]]; then
     ovnkube_node_mgmt_port_netdev_flag="--ovnkube-node-mgmt-port-netdev=${local_node_mgmt_port_netdev}"
@@ -2056,15 +2209,9 @@ ovnkube-controller-with-node() {
   fi
   echo "ctinv_flows_disable_flag=${ctinv_flows_disable_flag}"
 
-  ovn_conntrack_zone_flag=
-  if [[ ${ovn_conntrack_zone} != "" ]]; then
-     ovn_conntrack_zone_flag="--conntrack-zone=${ovn_conntrack_zone}"
-  fi
-  echo "ovn_conntrack_zone_flag: ${ovn_conntrack_zone_flag}"
-
   custom_gwsnat_rules_opts=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
-    custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:custom-gwsnat-rules | tr -d \")
+    custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key custom-gwsnat-rules) | tr -d \")
     if [[ -n ${custom_gwsnat_rules} ]]; then
       custom_gwsnat_rules_opts="--custom-gwsnat-rules=\"${custom_gwsnat_rules}\""
     fi
@@ -2231,7 +2378,6 @@ ovnkube-controller-with-node() {
     ${netflow_targets} \
     ${ofctrl_wait_before_clear} \
     ${ovn_acl_logging_rate_limit_flag} \
-    ${ovn_conntrack_zone_flag} \
     ${ovn_enable_svc_template_support_flag} \
     ${ovn_observ_enable_flag} \
     ${ovn_encap_ip_flag} \
@@ -2273,6 +2419,7 @@ ovnkube-controller-with-node() {
     ${enable_ovs_native_metrics_flag} \
     ${kata_dan_conf_dir_flag} \
     ${cluster_access_opts} \
+    ${ovn_instance_opts} \
     ${ovnkube_secure_mgmt_port_flag} \
     ${ovn_allow_icmp_netpol_flag} \
     --cluster-subnets ${net_cidr} --k8s-service-cidr=${svc_cidr} \
@@ -2283,7 +2430,7 @@ ovnkube-controller-with-node() {
     --logfile-maxage=${ovnkube_logfile_maxage} \
     --logfile-maxbackups=${ovnkube_logfile_maxbackups} \
     --logfile-maxsize=${ovnkube_logfile_maxsize} \
-    --logfile /var/log/ovn-kubernetes/ovnkube-controller-with-node.log \
+    --logfile "${ovnkubelogdir}/ovnkube-controller-with-node.log" \
     --loglevel=${ovnkube_loglevel} \
     --metrics-bind-address ${metrics_bind_address} \
     --metrics-enable-pprof \
@@ -2620,7 +2767,7 @@ ovn-cluster-manager() {
     --logfile-maxage=${ovnkube_logfile_maxage} \
     --logfile-maxbackups=${ovnkube_logfile_maxbackups} \
     --logfile-maxsize=${ovnkube_logfile_maxsize} \
-    --logfile /var/log/ovn-kubernetes/ovnkube-cluster-manager.log \
+    --logfile "${ovnkubelogdir}/ovnkube-cluster-manager.log" \
     --loglevel=${ovnkube_loglevel} \
     --metrics-bind-address ${ovnkube_cluster_manager_metrics_bind_address} \
     --metrics-enable-pprof \
@@ -2636,9 +2783,42 @@ ovn-cluster-manager() {
   exit 9
 }
 
+stop_ovn_controller() {
+  local pid_file="${OVN_RUNDIR}/ovn-controller.pid"
+  local pid
+
+  # TERM can arrive before startup or after the controller has already exited.
+  if [[ ! -e "${pid_file}" ]]; then
+    return 0
+  fi
+  if ! pid=$(cat "${pid_file}"); then
+    echo "Failed to read ovn-controller PID file ${pid_file}" >&2
+    return 1
+  fi
+  if [[ ! "${pid}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Invalid ovn-controller PID in ${pid_file}" >&2
+    return 1
+  fi
+
+  # A bare target can resolve to another instance through shared OVS_RUNDIR.
+  local ctl_file="${OVN_RUNDIR}/ovn-controller.${pid}.ctl"
+  if ! ovs-appctl --timeout=5 -t "${ctl_file}" exit --restart; then
+    echo "Failed to stop ovn-controller through ${ctl_file}" >&2
+    return 1
+  fi
+  return 0
+}
+
 # ovn-controller - all nodes
 ovn-controller() {
-  trap 'ovs-appctl -t ovn-controller exit --restart >/dev/null 2>&1; exit 0' TERM
+  if [[ -n "${ovn_instance_id}" && -z "${ovn_ct_zone_range}" ]]; then
+    echo "OVN_CT_ZONE_RANGE is required for ovn-controller when OVN_INSTANCE_ID is set" >&2
+    exit 1
+  fi
+  if [[ -n "${ovn_ct_zone_range}" ]]; then
+    ovn-kube-util validate-ct-zone-range --conntrack-zone="${ovn_conntrack_zone}" -- "${ovn_ct_zone_range}" || exit 1
+  fi
+  trap 'stop_ovn_controller; exit $?' TERM
   check_ovn_daemonset_version "1.4.0"
   rm -f ${OVN_RUNDIR}/ovn-controller.pid
 
@@ -2652,10 +2832,40 @@ ovn-controller() {
   ovs-vsctl del-ssl >/dev/null 2>&1
 
   local ovn_remote="unix:${OVN_RUNDIR}/ovnsb_db.sock"
-  ovs-vsctl set Open_vSwitch . external_ids:ovn-remote=\"${ovn_remote}\"
+  local ovn_remote_key
+  ovn_remote_key=$(external_id_key ovn-remote)
+  ovs-vsctl set Open_vSwitch . external_ids:${ovn_remote_key}=\"${ovn_remote}\"
   if [[ $? != 0 ]]; then
-    echo "Exiting, failed to set OVS external ID ovn-remote=${ovn_remote}"
+    echo "Exiting, failed to set OVS external ID ${ovn_remote_key}=${ovn_remote}"
     exit 1
+  fi
+  if [[ -n "${ovn_bridge_name}" ]]; then
+    local ovn_bridge_key
+    ovn_bridge_key=$(external_id_key ovn-bridge)
+    ovs-vsctl set Open_vSwitch . external_ids:${ovn_bridge_key}=\"${ovn_bridge_name}\"
+    if [[ $? != 0 ]]; then
+      echo "Exiting, failed to set OVS external ID ${ovn_bridge_key}=${ovn_bridge_name}"
+      exit 1
+    fi
+  fi
+  if [[ -n "${ovn_ct_zone_range}" ]]; then
+    local ovn_ct_zone_range_key
+    ovn_ct_zone_range_key=$(external_id_key ct-zone-range)
+    ovs-vsctl set Open_vSwitch . external_ids:${ovn_ct_zone_range_key}=\"${ovn_ct_zone_range}\"
+    if [[ $? != 0 ]]; then
+      echo "Exiting, failed to set OVS external ID ${ovn_ct_zone_range_key}=${ovn_ct_zone_range}"
+      exit 1
+    fi
+  fi
+  if [[ -n "${ovn_chassis_name}" ]]; then
+    # An absent key inherits the global bridge mappings. Preserve any mappings
+    # already configured for this chassis by adding the key only if missing.
+    local mappings_key
+    mappings_key=$(external_id_key ovn-bridge-mappings)
+    if ! ovs-vsctl add Open_vSwitch . external_ids "${mappings_key}=\"\""; then
+      echo "Exiting, failed to initialize OVS external ID ${mappings_key}" >&2
+      exit 1
+    fi
   fi
 
   echo "=============== ovn-controller  start_controller"
@@ -2741,7 +2951,7 @@ ovn-node() {
   fi
 
   OVN_NODE_PORT="--nodeport"
-  ovn_node_port=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-k8s-node-port | tr -d '\"')
+  ovn_node_port=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-k8s-node-port) | tr -d '\"')
   if [[ $? == 0 && "${ovn_node_port}" == "false" ]]; then
     OVN_NODE_PORT=""
   fi
@@ -2895,14 +3105,16 @@ ovn-node() {
 
   egress_interface=
   if [[ -n ${ovn_ex_gw_network_interface} ]]; then
-      egress_interface="--exgw-interface ${ovn_ex_gw_network_interface}"
+    egress_interface="--exgw-interface ${ovn_ex_gw_network_interface}"
   fi
+
+  derive_ovn_encap_ip_from_vtep_iface
 
   ovn_encap_ip_flag=
   if [[ ${ovn_encap_ip} != "" ]]; then
     ovn_encap_ip_flag="--encap-ip=${ovn_encap_ip}"
   else
-    ovn_encap_ip=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-encap-ip)
+    ovn_encap_ip=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-encap-ip))
     if [[ $? == 0 ]]; then
       ovn_encap_ip=$(echo ${ovn_encap_ip} | tr -d '\"')
       if [[ "${ovn_encap_ip}" != "" ]]; then
@@ -2944,7 +3156,7 @@ ovn-node() {
 
   local_node_mgmt_port_netdev=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
-    local_node_mgmt_port_netdev=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-k8s-mp-netdev)
+    local_node_mgmt_port_netdev=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key ovn-k8s-mp-netdev))
     if [[ $? == 0 ]]; then
       local_node_mgmt_port_netdev=$(echo ${local_node_mgmt_port_netdev} | tr -d '\"')
     fi
@@ -3005,11 +3217,6 @@ ovn-node() {
     representor_metering_nodes_flag="--representor-metering-nodes=${representor_metering_nodes}"
   fi
 
-  ovnkube_logfile_flag="--logfile /var/log/ovn-kubernetes/ovnkube.log"
-  if [[ ${ovnkube_logfile} != "" ]]; then
-    ovnkube_logfile_flag="--logfile ${ovnkube_logfile}"
-  fi
-
   ovnkube_enable_multi_external_gateway_flag=
   if [[ ${ovn_enable_multi_external_gateway} == "true" ]]; then
 	  ovnkube_enable_multi_external_gateway_flag="--enable-multi-external-gateway"
@@ -3025,15 +3232,9 @@ ovn-node() {
   fi
   echo "ovnkube_node_certs_flags=${ovnkube_node_certs_flags}"
 
-  ovn_conntrack_zone_flag=
-  if [[ ${ovn_conntrack_zone} != "" ]]; then
-     ovn_conntrack_zone_flag="--conntrack-zone=${ovn_conntrack_zone}"
-  fi
-  echo "ovn_conntrack_zone_flag=${ovn_conntrack_zone_flag}"
-
   custom_gwsnat_rules_opts=""
   if [[ ${ovnkube_node_mode} != "dpu-host" ]]; then
-    custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:custom-gwsnat-rules | tr -d \")
+    custom_gwsnat_rules=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:$(external_id_key custom-gwsnat-rules) | tr -d \")
     if [[ -n ${custom_gwsnat_rules} ]]; then
       custom_gwsnat_rules_opts="--custom-gwsnat-rules=\"${custom_gwsnat_rules}\""
     fi
@@ -3162,10 +3363,10 @@ ovn-node() {
         ${ofctrl_wait_before_clear} \
         ${ovn_encap_ip_flag} \
         ${ovn_encap_port_flag} \
+        ${ovn_instance_opts} \
         ${OVN_NODE_PORT} \
-        ${ovn_conntrack_zone_flag} \
         ${ovnkube_enable_multi_external_gateway_flag} \
-        ${ovnkube_logfile_flag} \
+        --logfile "${ovnkube_logfile:-${ovnkubelogdir}/ovnkube.log}" \
         ${ovnkube_metrics_tls_opts} \
         ${ovnkube_node_certs_flags} \
         ${ovnkube_node_mgmt_port_netdev_flag} \
@@ -3225,7 +3426,29 @@ ovn-node() {
 cleanup-ovn-node() {
   check_ovn_daemonset_version "1.4.0"
 
-  rm -f /etc/cni/net.d/10-ovn-kubernetes.conf
+  # Cleanup is a fresh ovnkube process: it must use the running stack's
+  # identity and mode rather than defaulting to the unnamed full stack.
+  local cleanup_node_args=(
+    "--config-file=/run/ovnkube-config/ovnkube.conf"
+    "--ovnkube-node-mode=${ovnkube_node_mode}"
+  )
+  if [[ ${ovnkube_node_mode} == "dpu-host" ]]; then
+    # DPU-host config validation requires the management-port selection.
+    if [[ -n ${ovnkube_node_mgmt_port_dp_resource_name} ]]; then
+      cleanup_node_args+=("--ovnkube-node-mgmt-port-dp-resource-name=${ovnkube_node_mgmt_port_dp_resource_name}")
+    elif [[ -n ${ovnkube_node_mgmt_port_netdev} ]]; then
+      cleanup_node_args+=("--ovnkube-node-mgmt-port-netdev=${ovnkube_node_mgmt_port_netdev}")
+    fi
+  fi
+  # The shared config file may select no-overlay transport, which requires
+  # the same route-advertisements flag used at startup.
+  if [[ ${ovn_route_advertisements_enable} == "true" ]]; then
+    cleanup_node_args+=("--enable-route-advertisements")
+  fi
+
+  if [[ ${ovnkube_node_mode} != "dpu" ]]; then
+    rm -f /etc/cni/net.d/10-ovn-kubernetes.conf
+  fi
 
   echo "=============== time: $(date +%d-%m-%H:%M:%S:%N) cleanup-ovn-node - (wait for ovn-controller to exit)"
   retries=0
@@ -3254,10 +3477,12 @@ cleanup-ovn-node() {
     [[ -n ${K8S_CACERT_DATA:-} ]] && cleanup_api_args+=("--k8s-cacert-data=${K8S_CACERT_DATA}")
     [[ -n ${K8S_CACERT:-} ]] && cleanup_api_args+=("--k8s-cacert=${K8S_CACERT}")
   fi
-  /usr/bin/ovnkube --cleanup-node ${K8S_NODE} --gateway-mode=${ovn_gateway_mode} ${ovn_gateway_opts} \
+  /usr/bin/ovnkube --cleanup-node "${K8S_NODE}" --gateway-mode=${ovn_gateway_mode} ${ovn_gateway_opts} \
+    ${ovn_instance_opts} \
+    "${cleanup_node_args[@]}" \
     "${cleanup_api_args[@]}" \
     --loglevel=${ovnkube_loglevel} \
-    --logfile /var/log/ovn-kubernetes/ovnkube.log \
+    --logfile "${ovnkubelogdir}/ovnkube.log" \
     --ovn-config-namespace ${ovn_kubernetes_namespace}
 
 }
@@ -3356,7 +3581,7 @@ case ${cmd} in
   cleanup-ovs-server
   ;;
 "cleanup-ovn-node")
-  cleanup-ovn-node
+  cleanup-ovn-node || exit $?
   ;;
 "ovs-metrics")
   ovs-metrics

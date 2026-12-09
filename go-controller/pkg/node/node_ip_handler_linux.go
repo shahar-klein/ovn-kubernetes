@@ -652,18 +652,19 @@ func (c *addressManager) getPrimaryHostEgressIPs() (sets.Set[string], error) {
 
 // updateOVNEncapIPAndReconnect updates encap IP to OVS when the node primary IP changed.
 func (c *addressManager) updateOVNEncapIPAndReconnect(newIP net.IP) {
+	encapIPKey := util.OvnExternalIDKey("ovn-encap-ip")
 	alreadyConfigured := false
 	ovs, err := ovsops.GetOpenvSwitch(c.ovsClient)
 	if err != nil {
 		klog.Warningf("Unable to retrieve configured ovn-encap-ip from OVS: %v", err)
-	} else if encapIP := ovs.ExternalIDs["ovn-encap-ip"]; encapIP != "" && newIP.String() == encapIP {
+	} else if encapIP := ovs.ExternalIDs[encapIPKey]; encapIP != "" && newIP.String() == encapIP {
 		klog.V(4).Infof("Will not update encap IP %s - it is already configured", newIP.String())
 		alreadyConfigured = true
 	}
 
 	if !alreadyConfigured {
 		if err := ovsops.UpdateOpenvSwitchExternalIDs(c.ovsClient, map[string]string{
-			"ovn-encap-ip": newIP.String(),
+			encapIPKey: newIP.String(),
 		}); err != nil {
 			klog.Errorf("Error setting OVS encap IP %s: %v", newIP.String(), err)
 			return
@@ -676,7 +677,7 @@ func (c *addressManager) updateOVNEncapIPAndReconnect(newIP net.IP) {
 		// otherwise there will be a max delay of 200s due to the 100s
 		// ovn-controller inactivity probe. Best-effort: still let the
 		// annotation below converge on failure.
-		if _, stderr, err := util.RunOVNAppctlWithTimeout(5, "-t", "ovn-controller", "exit", "--restart"); err != nil {
+		if _, stderr, err := util.RunOVNControllerAppCtlWithTimeout(5, "exit", "--restart"); err != nil {
 			klog.Errorf("Failed to exit ovn-controller %v %q", err, stderr)
 		}
 	}

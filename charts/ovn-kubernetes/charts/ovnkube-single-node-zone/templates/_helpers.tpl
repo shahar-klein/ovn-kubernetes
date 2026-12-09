@@ -54,3 +54,29 @@ app.kubernetes.io/name: {{ include "ovnkube-node.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
+{{/*
+Match ovnkube.sh's runtime directory derivation. In particular, OVS can override
+K8S_NODE with the host node served by this stack. OVN_CHASSIS_NAME is not an input
+to ovnkube.sh; OVN_INSTANCE_ID is the only supported instance identity input.
+*/}}
+{{- define "ovnkube-single-node-zone.readinessCommand" -}}
+{{- if .Values.ovnInstanceID -}}
+- /bin/bash
+- -ec
+- |
+  sanitize_ovn_id() { echo "$1" | sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^-+//; s/-+$//'; }
+  k8s_node=${K8S_NODE:-$(hostname)}
+  if [[ ${OVNKUBE_NODE_MODE:-full} == "dpu" ]]; then
+    host_node=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:host-k8s-nodename | tr -d '\"')
+    k8s_node=${host_node:-${k8s_node}}
+  fi
+  instance_id=$(sanitize_ovn_id "${OVN_INSTANCE_ID}")
+  chassis_name=$(sanitize_ovn_id "${instance_id}-${k8s_node}")
+  exec /usr/bin/ovn-kube-util readiness-probe -t {{ .target }} --ovn-run-dir "/var/run/ovn/${chassis_name}"{{ if eq .target "ovn-controller" }} --ovs-run-dir /var/run/openvswitch{{ end }}
+{{- else -}}
+- /usr/bin/ovn-kube-util
+- readiness-probe
+- -t
+- {{ .target }}
+{{- end -}}
+{{- end }}

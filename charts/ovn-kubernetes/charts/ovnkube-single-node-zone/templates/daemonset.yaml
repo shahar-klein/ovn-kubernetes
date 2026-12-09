@@ -2,6 +2,9 @@
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 */ -}}
+{{- if and .Values.ovnInstanceID (empty .Values.ctZoneRange) -}}
+{{- fail "ovnkube-single-node-zone.ctZoneRange is required when ovnInstanceID is set" -}}
+{{- end -}}
 ---
 apiVersion: v1
 kind: Service
@@ -115,6 +118,10 @@ spec:
         resources:
           {{- toYaml .Values.ovnkubeSingleNodeZoneNbdb.resources | nindent 10 }}
         env:
+        - name: OVN_INSTANCE_ID
+          value: {{ default "" .Values.ovnInstanceID | quote }}
+        - name: OVN_BRIDGE_NAME
+          value: {{ default "" .Values.ovnBridgeName | quote }}
         - name: OVN_DAEMONSET_VERSION
           value: "1.4.0"
         - name: OVN_LOGLEVEL_NB
@@ -144,7 +151,8 @@ spec:
               fieldPath: spec.nodeName
         readinessProbe:
           exec:
-            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovnnb-db"]
+            command:
+              {{- include "ovnkube-single-node-zone.readinessCommand" (dict "Values" .Values "target" "ovnnb-db") | nindent 14 }}
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 60
@@ -181,6 +189,10 @@ spec:
         resources:
           {{- toYaml .Values.ovnkubeSingleNodeZoneSbdb.resources | nindent 10 }}
         env:
+        - name: OVN_INSTANCE_ID
+          value: {{ default "" .Values.ovnInstanceID | quote }}
+        - name: OVN_BRIDGE_NAME
+          value: {{ default "" .Values.ovnBridgeName | quote }}
         - name: OVN_DAEMONSET_VERSION
           value: "1.4.0"
         - name: OVN_LOGLEVEL_SB
@@ -205,7 +217,8 @@ spec:
 
         readinessProbe:
           exec:
-            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovnsb-db"]
+            command:
+              {{- include "ovnkube-single-node-zone.readinessCommand" (dict "Values" .Values "target" "ovnsb-db") | nindent 14 }}
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 60
@@ -237,6 +250,14 @@ spec:
           name: ovnkube-config
           readOnly: true
         env:
+        - name: K8S_NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: OVN_INSTANCE_ID
+          value: {{ default "" .Values.ovnInstanceID | quote }}
+        - name: OVN_BRIDGE_NAME
+          value: {{ default "" .Values.ovnBridgeName | quote }}
         - name: OVN_DAEMONSET_VERSION
           value: "1.4.0"
         - name: OVN_LOGLEVEL_NORTHD
@@ -252,7 +273,8 @@ spec:
               fieldPath: metadata.namespace
         readinessProbe:
           exec:
-            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovn-northd"]
+            command:
+              {{- include "ovnkube-single-node-zone.readinessCommand" (dict "Values" .Values "target" "ovn-northd") | nindent 14 }}
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 60
@@ -357,10 +379,22 @@ spec:
           readOnly: true
 
         env:
+        {{- with .Values.ovnVtepIface }}
+        - name: OVN_VTEP_IFACE
+          value: {{ . | quote }}
+        {{- end }}
+        - name: OVN_INSTANCE_ID
+          value: {{ default "" .Values.ovnInstanceID | quote }}
+        - name: OVN_BRIDGE_NAME
+          value: {{ default "" .Values.ovnBridgeName | quote }}
+        - name: OVN_CT_ZONE_RANGE
+          value: {{ default "" .Values.ctZoneRange | quote }}
         {{- if .Values.global.enableCoredumps }}
         - name: GOTRACEBACK
           value: "crash"
         {{- end }}
+        - name: OVN_KUBERNETES_CONNTRACK_ZONE
+          value: {{ .Values.global.conntrackZone | quote }}
         - name: OVN_EGRESSSERVICE_ENABLE
           value: {{ hasKey .Values.global "enableEgressService" | ternary .Values.global.enableEgressService false | quote }}
         - name: OVN_DAEMONSET_VERSION
@@ -651,6 +685,18 @@ spec:
           name: ovnkube-config
           readOnly: true
         env:
+        - name: K8S_NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: OVN_INSTANCE_ID
+          value: {{ default "" .Values.ovnInstanceID | quote }}
+        - name: OVN_BRIDGE_NAME
+          value: {{ default "" .Values.ovnBridgeName | quote }}
+        - name: OVN_CT_ZONE_RANGE
+          value: {{ default "" .Values.ctZoneRange | quote }}
+        - name: OVN_KUBERNETES_CONNTRACK_ZONE
+          value: {{ .Values.global.conntrackZone | quote }}
         - name: OVN_DAEMONSET_VERSION
           value: "1.4.0"
         - name: OVN_LOGLEVEL_CONTROLLER
@@ -666,7 +712,8 @@ spec:
               fieldPath: metadata.namespace
         readinessProbe:
           exec:
-            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovn-controller"]
+            command:
+              {{- include "ovnkube-single-node-zone.readinessCommand" (dict "Values" .Values "target" "ovn-controller") | nindent 14 }}
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 60

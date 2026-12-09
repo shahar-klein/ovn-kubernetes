@@ -85,6 +85,18 @@ func SetupMockOVSPidFile() error {
 	return afero.WriteFile(AppFs, "/var/run/openvswitch/ovs-vswitchd.pid", []byte("1234"), 0o644)
 }
 
+// SetupMockOVNControllerPidFile sets up a mock filesystem entry for ovn-controller.pid.
+func SetupMockOVNControllerPidFile() error {
+	if runner == nil {
+		return fmt.Errorf("cannot set up ovn-controller pid file before exec runner initialization")
+	}
+	err := AppFs.MkdirAll(runner.ovnRunDir, 0o755)
+	if err != nil {
+		return err
+	}
+	return afero.WriteFile(AppFs, filepath.Join(runner.ovnRunDir, "ovn-controller.pid"), []byte("1234"), 0o644)
+}
+
 func runningPlatform() (string, error) {
 	if runtime.GOOS == windowsOS {
 		return windowsOS, nil
