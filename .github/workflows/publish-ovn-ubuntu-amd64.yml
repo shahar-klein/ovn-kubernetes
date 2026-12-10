@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Publish OVN Ubuntu multiarch test image
+name: Prepare OVN Ubuntu multiarch attestation candidate
 on:
   workflow_dispatch:
   pull_request:
@@ -19,21 +19,16 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.head.ref == 'poc/github-ci-port' &&
         github.event.label.name == 'publish-nvcr-poc'))
+    name: Build and push multiarch attestation candidate
     environment: nvcr-poc
-    name: Publish Ubuntu image (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      tags: ${{ steps.image.outputs.tags }}
+      sbom_artifact_id: ${{ steps.image.outputs.sbom-artifact-id }}
     env:
-      # Keep the tags stable when GitHub retries only the failed jobs.
-      IMAGE_TAG: ${{ matrix.arch }}.poc-${{ github.run_id }}
+      IMAGE_TAG: multi.poc-${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +48,8 @@ jobs:
           context: .
           dockerfile: dist/images/Dockerfile.ubuntu.nv
           buildkit-config: ''
-          platforms: linux/${{ matrix.arch }}
+          platforms: linux/amd64,linux/arm64
+          prepare-attestation: 'true'
           push: 'true'
           registry: nvcr.io
           username: '$oauthtoken'
@@ -62,37 +58,17 @@ jobs:
             BASE_IMAGE=ubuntu:24.04
             OVS_SOURCE=doca
             OVN_SOURCE=uca
-      - name: Report published digest
+      - name: Report candidate and evidence
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
+          SBOM_ARTIFACT_ID: ${{ steps.image.outputs.sbom-artifact-id }}
         shell: bash
         run: |
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'Published %s:%s@%s\n' "$IMAGE" "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$SBOM_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'Candidate: %s@%s\nSBOM artifact ID: %s\n' "$IMAGE" "$DIGEST" "$SBOM_ARTIFACT_ID" >> "$GITHUB_STEP_SUMMARY"
 
-  publish-index:
-    name: Publish Ubuntu multiarch manifest
-    needs: publish
-    environment: nvcr-poc
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      # Track shared DSX support for combining images from separate native jobs.
-      - name: Publish and verify the NVCR manifest
-        env:
-          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
-        shell: bash
-        run: |
-          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
-          tag="$IMAGE:multi.poc-$GITHUB_RUN_ID"
-          docker buildx imagetools create --tag "$tag" \
-            "$IMAGE:amd64.poc-$GITHUB_RUN_ID" \
-            "$IMAGE:arm64.poc-$GITHUB_RUN_ID"
-          docker buildx imagetools inspect --raw "$tag" | jq -e '
-            [.manifests[].platform
-             | select(.os == "linux")
-             | .architecture] | sort == ["amd64", "arm64"]
-          '
-          digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'Published %s@%s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+  # DSX follow-up: allow attest-image.yml jobs to select the caller's
+  # nvcr-poc environment and read its NVCR_POC_TOKEN for registry login.
+  # Once supported, pass the build outputs to that workflow to sign, verify,
+  # and promote the candidate to the requested multi.poc tag.
