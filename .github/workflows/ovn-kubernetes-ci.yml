@@ -65,3 +65,37 @@ jobs:
           packages=$(split -n "l/$((SHARD + 1))/11" "$RUNNER_TEMP/ovn-packages" | paste -sd ' ' -)
           test -n "$packages"
           make check CONTAINER_RUNNABLE=1 CGO_ENABLED=1 PKGS="$packages"
+
+
+  compile:
+    name: Make OVN-Kubernetes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - name: Compile binaries
+        working-directory: go-controller
+        shell: bash
+        run: |
+          make build 2>&1 | tee make.log
+          _output/go/bin/ovnkube --version
+      - name: Lint and check formatting
+        working-directory: go-controller
+        # Track shared DSX support for the repository's pinned lint wrapper
+        # and formatting checks. The downstream job calls these Make targets.
+        run: |
+          make lint CONTAINER_RUNNABLE=1
+          make gofmt CONTAINER_RUNNABLE=1
+      - name: Upload compile log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: make-ovn-kubernetes
+          path: go-controller/make.log
+          if-no-files-found: ignore
