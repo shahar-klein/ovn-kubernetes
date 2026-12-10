@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish OVN Ubuntu amd64 test image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: nvcr-poc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IMAGE: nvcr.io/nv-ngn/sdn/ovnkube
+      IMAGE_TAG: amd64.poc-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check NVCR credential is configured
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          : "${NVCR_TOKEN:?Add NVCR_POC_TOKEN to the nvcr-poc environment}"
+      - name: Build and push Ubuntu 24.04 OVN image
+        id: image
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/docker-build@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        with:
+          image: ${{ env.IMAGE }}
+          tags: ${{ env.IMAGE_TAG }}
+          context: .
+          dockerfile: dist/images/Dockerfile.ubuntu.nv
+          buildkit-config: ''
+          platforms: linux/amd64
+          push: 'true'
+          registry: nvcr.io
+          username: '$oauthtoken'
+          password: ${{ secrets.NVCR_POC_TOKEN }}
+          build-args: |
+            BASE_IMAGE=ubuntu:24.04
+            OVS_SOURCE=doca
+            OVN_SOURCE=uca
+      - name: Report published digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        shell: bash
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Published %s:%s@%s\n' "$IMAGE" "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
