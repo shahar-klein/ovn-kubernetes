@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Publish OVN Ubuntu amd64 test image
+name: Publish OVN Ubuntu multiarch test image
 on:
   workflow_dispatch:
   pull_request:
@@ -7,6 +7,8 @@ on:
     types: [labeled]
 permissions:
   contents: read
+env:
+  IMAGE: nvcr.io/nv-ngn/sdn/ovnkube
 jobs:
   publish:
     if: >-
@@ -18,11 +20,20 @@ jobs:
         github.event.pull_request.head.ref == 'poc/github-ci-port' &&
         github.event.label.name == 'publish-nvcr-poc'))
     environment: nvcr-poc
-    runs-on: ubuntu-24.04
+    name: Publish Ubuntu image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
-      IMAGE: nvcr.io/nv-ngn/sdn/ovnkube
-      IMAGE_TAG: amd64.poc-${{ github.run_id }}-${{ github.run_attempt }}
+      # Keep the tags stable when GitHub retries only the failed jobs.
+      IMAGE_TAG: ${{ matrix.arch }}.poc-${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +53,7 @@ jobs:
           context: .
           dockerfile: dist/images/Dockerfile.ubuntu.nv
           buildkit-config: ''
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           push: 'true'
           registry: nvcr.io
           username: '$oauthtoken'
@@ -58,3 +69,30 @@ jobs:
         run: |
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'Published %s:%s@%s\n' "$IMAGE" "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-index:
+    name: Publish Ubuntu multiarch manifest
+    needs: publish
+    environment: nvcr-poc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Track shared DSX support for combining images from separate native jobs.
+      - name: Publish and verify the NVCR manifest
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+          tag="$IMAGE:multi.poc-$GITHUB_RUN_ID"
+          docker buildx imagetools create --tag "$tag" \
+            "$IMAGE:amd64.poc-$GITHUB_RUN_ID" \
+            "$IMAGE:arm64.poc-$GITHUB_RUN_ID"
+          docker buildx imagetools inspect --raw "$tag" | jq -e '
+            [.manifests[].platform
+             | select(.os == "linux")
+             | .architecture] | sort == ["amd64", "arm64"]
+          '
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Published %s@%s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
