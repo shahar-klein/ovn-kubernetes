@@ -2,11 +2,21 @@
 name: Publish OVN Ubuntu amd64 test image
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [labeled]
 permissions:
   contents: read
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'shahar-klein/ovn-kubernetes' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.number == 1 &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'poc/github-ci-port' &&
+        github.event.label.name == 'publish-nvcr-poc'))
     environment: nvcr-poc
     runs-on: ubuntu-24.04
     timeout-minutes: 45
