@@ -34,3 +34,34 @@ jobs:
       - if: matrix.check.target == 'api-reference'
         name: Verify generated API reference
         run: make -C docs verify-api-reference
+
+  make-check:
+    name: Make check (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - name: Run downstream test harness
+        # Shared DSX go-test runs go test directly. Track support for the
+        # repo harness, which handles root-only packages and Ginkgo reports.
+        working-directory: go-controller
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          go list -buildvcs=false -mod=vendor -f '{{if len .TestGoFiles}}{{.ImportPath}}{{end}}' \
+            ./cmd/... ./pkg/... ./hybrid-overlay/... | sed '/^$/d' | LC_ALL=C sort > "$RUNNER_TEMP/ovn-packages"
+          test -s "$RUNNER_TEMP/ovn-packages"
+          packages=$(split -n "l/$((SHARD + 1))/11" "$RUNNER_TEMP/ovn-packages" | paste -sd ' ' -)
+          test -n "$packages"
+          make check CONTAINER_RUNNABLE=1 CGO_ENABLED=1 PKGS="$packages"
