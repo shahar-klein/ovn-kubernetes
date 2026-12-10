@@ -123,3 +123,31 @@ jobs:
           name: make-ovn-kubernetes
           path: go-controller/make.log
           if-no-files-found: ignore
+
+
+  build-ubuntu-2404-amd64:
+    name: Build Ubuntu 24.04 OVN image (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with public OVN and OVS packages
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/docker-build@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        with:
+          image: ovn-kube-ubuntu
+          tags: ci
+          context: .
+          dockerfile: dist/images/Dockerfile.ubuntu.nv
+          platforms: linux/amd64
+          push: 'false'
+          load: 'true'
+          # Follow the downstream public-package path for main. Track the
+          # private FIPS base, package pins, and BuildKit secret separately.
+          build-args: |
+            BASE_IMAGE=ubuntu:24.04
+            OVS_SOURCE=doca
+            OVN_SOURCE=uca
+      - name: Confirm the image is available locally
+        run: docker image inspect ovn-kube-ubuntu:ci --format '{{.Os}}/{{.Architecture}}' | grep -Fx linux/amd64
