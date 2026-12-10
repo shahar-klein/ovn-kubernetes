@@ -140,6 +140,7 @@ jobs:
           tags: ci
           context: .
           dockerfile: dist/images/Dockerfile.ubuntu.nv
+          buildkit-config: ''
           platforms: linux/amd64
           push: 'false'
           load: 'true'
