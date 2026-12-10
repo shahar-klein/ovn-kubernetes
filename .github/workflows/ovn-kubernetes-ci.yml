@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+name: OVN-Kubernetes CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.check.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - name: Verify third-party licenses
+            target: licenses
+          - name: Verify API reference
+            target: api-reference
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - if: matrix.check.target == 'licenses'
+        name: Verify third-party licenses
+        run: make -C go-controller verify-third-party-licenses
+      - if: matrix.check.target == 'api-reference'
+        name: Verify generated API reference
+        run: make -C docs verify-api-reference
