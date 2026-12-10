@@ -2,6 +2,7 @@
 name: OVN-Kubernetes CI
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -35,7 +36,30 @@ jobs:
         name: Verify generated API reference
         run: make -C docs verify-api-reference
 
+  make-check-policy:
+    name: Check Make-Check skip request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.checkbox.outputs.skip }}
+    steps:
+      - id: checkbox
+        name: Read PR description checkbox
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          skip=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            grep -Eiq $'^[ \t]*- \\[x\\][ \t]+Skip make check[ \t]*\r?$' <<< "$PR_BODY"; then
+            skip=true
+            echo 'Make-Check skipped by the PR description checkbox.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   make-check:
+    needs: make-check-policy
+    if: needs.make-check-policy.outputs.skip == 'false'
     name: Make check (shard ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
