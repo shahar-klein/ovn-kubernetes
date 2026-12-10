@@ -125,9 +125,17 @@ jobs:
           if-no-files-found: ignore
 
 
-  build-ubuntu-2404-amd64:
-    name: Build Ubuntu 24.04 OVN image (amd64)
-    runs-on: ubuntu-24.04
+  build-ubuntu-2404:
+    name: Build Ubuntu 24.04 OVN image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,7 +149,7 @@ jobs:
           context: .
           dockerfile: dist/images/Dockerfile.ubuntu.nv
           buildkit-config: ''
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           push: 'false'
           load: 'true'
           # Follow the downstream public-package path for main. Track the
@@ -151,4 +159,4 @@ jobs:
             OVS_SOURCE=doca
             OVN_SOURCE=uca
       - name: Confirm the image is available locally
-        run: docker image inspect ovn-kube-ubuntu:ci --format '{{.Os}}/{{.Architecture}}' | grep -Fx linux/amd64
+        run: docker image inspect ovn-kube-ubuntu:ci --format '{{.Os}}/{{.Architecture}}' | grep -Fx linux/${{ matrix.arch }}
