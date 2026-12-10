@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Check downstream Kind node image
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+permissions: {}
+jobs:
+  pull:
+    name: Pull and pin the downstream Kind node image
+    if: >-
+      github.repository == 'shahar-klein/ovn-kubernetes' &&
+      github.event.pull_request.number == 1 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'poc/github-ci-port' &&
+      github.event.label.name == 'check-kind-node-image'
+    runs-on: ubuntu-24.04
+    environment: nvcr-poc
+    timeout-minutes: 15
+    env:
+      IMAGE: nvcr.io/nv-ngn/sdn/kind-node-doca
+      TAG: '1.34'
+    steps:
+      - name: Resolve and pull the amd64 image from NVCR
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          : "${NVCR_TOKEN:?Add NVCR_POC_TOKEN to nvcr-poc}"
+          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          pinned_image="$IMAGE:$TAG@$digest"
+          docker pull --platform linux/amd64 "$pinned_image"
+          printf 'Pulled linux/amd64 successfully\n\n%s\n' "$pinned_image" >> "$GITHUB_STEP_SUMMARY"
