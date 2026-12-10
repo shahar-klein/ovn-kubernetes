@@ -18,7 +18,7 @@ jobs:
         github.event.pull_request.number == 1 &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.head.ref == 'poc/github-ci-port' &&
-        github.event.label.name == 'publish-nvcr-poc'))
+        (github.event.label.name == 'publish-nvcr-poc' || github.event.label.name == 'sign-nvcr-poc')))
     environment: nvcr-poc
     name: Publish Ubuntu image (${{ matrix.arch }})
     strategy:
@@ -76,9 +76,12 @@ jobs:
     environment: nvcr-poc
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     steps:
       # Track shared DSX support for combining images from separate native jobs.
       - name: Publish and verify the NVCR manifest
+        id: manifest
         env:
           NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
         shell: bash
@@ -95,4 +98,43 @@ jobs:
           '
           digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'Published %s@%s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  # Track shared DSX support for Starfleet signing of an existing digest.
+  sign-index:
+    name: Sign the published multiarch manifest
+    needs: publish-index
+    if: github.event_name == 'pull_request' && github.event.label.name == 'sign-nvcr-poc'
+    environment: nvcr-poc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      SIGNER_IMAGE: nvcr.io/nv-ngn/sdn/cosign_image@sha256:de62790d3472b7c0ed7242765bd831ab328824d1bd8dcc3f93299126577f75a1
+    steps:
+      - name: Sign the verified NVCR digest with Starfleet
+        env:
+          DIGEST: ${{ needs.publish-index.outputs.digest }}
+          NVCR_PASS: ${{ secrets.NVCR_POC_TOKEN }}
+          STARFLEET_USER: ${{ secrets.STARFLEET_USER }}
+          STARFLEET_PASS: ${{ secrets.STARFLEET_PASS }}
+        shell: bash
+        run: |
+          : "${NVCR_PASS:?Add NVCR_POC_TOKEN to nvcr-poc}"
+          : "${STARFLEET_USER:?Add STARFLEET_USER to nvcr-poc}"
+          : "${STARFLEET_PASS:?Add STARFLEET_PASS to nvcr-poc}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          export IMAGE_NAME="$IMAGE@$DIGEST"
+          # shellcheck disable=SC2016
+          export NVCR_USER='$oauthtoken'
+          printf '%s' "$NVCR_PASS" | docker login nvcr.io --username "$NVCR_USER" --password-stdin
+          docker pull "$SIGNER_IMAGE"
+          output=$(docker run --rm -e STARFLEET_USER -e STARFLEET_PASS \
+            -e NVCR_USER -e NVCR_PASS -e IMAGE_NAME --entrypoint /sign_image.sh "$SIGNER_IMAGE")
+          signed_digest=$(awk -F'SUCCESS:' 'NF > 1 {split($2, parts, " "); print parts[1]}' <<< "$output")
+          if [[ "$signed_digest" != "$DIGEST" ]]; then
+            echo '::error::Starfleet did not confirm the published manifest digest'
+            exit 1
+          fi
+          printf 'Starfleet signer reported success for %s\n' "$IMAGE_NAME" >> "$GITHUB_STEP_SUMMARY"
