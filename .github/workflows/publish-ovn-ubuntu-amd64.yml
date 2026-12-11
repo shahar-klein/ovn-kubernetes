@@ -147,15 +147,17 @@ jobs:
           printf 'Verified NVCR provenance for %s@%s\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    name: Deploy OVN-Kubernetes with the downstream node image
+    name: Run downstream Kind control-plane e2e
     needs: publish-index
     if: github.event_name == 'pull_request' && github.event.label.name == 'run-kind-e2e-poc'
     runs-on: ubuntu-24.04
     environment: nvcr-poc
-    timeout-minutes: 25
+    timeout-minutes: 240
     env:
       KIND_NODE_IMAGE: nvcr.io/nv-ngn/sdn/kind-node-doca:1.34@sha256:af0eb84759263220786a82bb6877cec2a4c455445b50ff64bdb1524792ed5260
       KIND_CLUSTER_NAME: run-kind-e2e
+      NET_CIDR_IPV4: 10.192.0.0/16/26,10.220.0.0/16/24
+      SVC_CIDR_IPV4: 10.223.0.0/16
       OVN_IMAGE: nvcr.io/nv-ngn/sdn/ovnkube:kind-${{ github.sha }}
       OVN_DIGEST: ${{ needs.publish-index.outputs.digest }}
     steps:
@@ -185,7 +187,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Start Kind without its default CNI or kube-proxy
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: test/e2e/go.mod
+          cache-dependency-path: test/e2e/go.sum
+      - name: Create the Kind control-plane test cluster
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/kind-config.yaml" <<'EOF'
@@ -194,28 +200,96 @@ jobs:
           networking:
             disableDefaultCNI: true
             kubeProxyMode: "none"
+            podSubnet: "10.192.0.0/16"
+            serviceSubnet: "10.223.0.0/16"
+          nodes:
+            - role: control-plane
+            - role: control-plane
+            - role: control-plane
+            - role: worker
+            - role: worker
           EOF
           export KUBECONFIG="$RUNNER_TEMP/run-kind-e2e.kubeconfig"
           printf 'KUBECONFIG=%s\n' "$KUBECONFIG" >> "$GITHUB_ENV"
           # Node readiness depends on OVN installing the CNI in the next step.
           kind create cluster --name "$KIND_CLUSTER_NAME" --image "$KIND_NODE_IMAGE" \
             --config "$RUNNER_TEMP/kind-config.yaml" --kubeconfig "$KUBECONFIG"
-          node=$(kind get nodes --name "$KIND_CLUSTER_NAME")
+          node="$KIND_CLUSTER_NAME-control-plane"
           kubectl_path=$(docker exec "$node" sh -c 'command -v kubectl')
           docker cp -L "$node:$kubectl_path" "$RUNNER_TEMP/kubectl"
-      - name: Load the published amd64 image and deploy OVN-Kubernetes
+      - name: Prepare Kind nodes for the control-plane suite
+        shell: bash
+        run: |
+          sudo modprobe openvswitch
+          sudo modprobe sctp
+          kubectl label nodes -l node-role.kubernetes.io/control-plane k8s.ovn.org/ovnkube-db=true --overwrite
+          kubectl taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane:NoSchedule- || true
+          pod_capacities=(54 246)
+          index=0
+          for node in $(kind get nodes --name "$KIND_CLUSTER_NAME"); do
+            kubectl label node "$node" "k8s.ovn.org/zone-name=$node" \
+              "k8s.ovn.org/num-pods=${pod_capacities[index % 2]}" --overwrite
+            index=$((index + 1))
+            docker exec "$node" systemctl disable --now firewalld
+            docker exec "$node" systemctl start openvswitch-switch
+            docker exec "$node" ovs-vsctl --timeout=10 show
+            docker exec "$node" sh -ec 'command -v curl || { apt-get update && apt-get install -y curl; }'
+          done
+      - name: Deploy OVN CNI and tracing
+        env:
+          KIND_HELM_OVN_TIMEOUT: '1200'
         shell: bash
         working-directory: contrib
         run: |
+          cat > "$RUNNER_TEMP/ovn-control-plane-values.yaml" <<'EOF'
+          tags:
+            ovs-node: false
+          global:
+            enableAdminNetworkPolicy: true
+            enableEgressIp: true
+            enableEgressQos: true
+            clusterDefaultNad: default/ovn-primary
+            enablePodHostPort: true
+          ovnkube-control-plane:
+            replicas: 3
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                    - matchExpressions:
+                        - key: node-role.kubernetes.io/control-plane
+                          operator: Exists
+          EOF
           ./kind-helm.sh --deploy --cluster-name "$KIND_CLUSTER_NAME" \
-            --kubeconfig "$KUBECONFIG" --ovn-image "$OVN_IMAGE"
-      - name: Verify OVN pods and the node are Ready
+            --kubeconfig "$KUBECONFIG" --ovn-image "$OVN_IMAGE" \
+            --keep-taint --multi-network-enable --enable-tracing \
+            --multicast-enabled --ovn-empty-lb-events --network-qos-enable --allow-icmp-netpol \
+            --extra-values "$RUNNER_TEMP/ovn-control-plane-values.yaml"
+      - name: Run the downstream control-plane e2e suite
         shell: bash
+        working-directory: test
+        env:
+          JOB_NAME: control-plane-helm-kind
+          E2E_CP_DOWNSTREAM_HOOK: ./scripts/e2e-cp-nvidia-overrides.sh
+          ENABLE_MULTI_NET: 'true'
+          PLATFORM_IPV4_SUPPORT: 'true'
+          PLATFORM_IPV6_SUPPORT: 'false'
+          KIND_ENABLE_INTERCONNECT: 'true'
+          OVN_ENABLE_INTERCONNECT: 'true'
+          OVN_HA: 'false'
+          OVN_GATEWAY_MODE: shared
         run: |
-          kubectl -n ovn-kubernetes wait --for=condition=Ready pod --all --timeout=2m
-          kubectl wait --for=condition=Ready node --all --timeout=2m
-          kubectl -n ovn-kubernetes get pods -o wide
-          printf 'OVN pods and Kind node are Ready with %s@%s\n' "$IMAGE" "$OVN_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          export E2E_REPORT_DIR="$PWD/_artifacts"
+          mkdir -p "$E2E_REPORT_DIR"
+          E2E_REPORT_PREFIX=control-plane-helm-kind_ ./scripts/e2e-cp.sh
+          WHAT=Serial E2E_REPORT_PREFIX=control-plane-helm-kind_serial_ ./scripts/e2e-cp.sh Serial "Pod hostPort"
+      - name: Upload control-plane test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-control-plane-e2e
+          path: test/_artifacts
+          if-no-files-found: ignore
       - name: Show cluster state on failure
         if: failure()
         shell: bash
@@ -224,4 +298,8 @@ jobs:
             kubectl get nodes -o wide || true
             kubectl get pods -A -o wide || true
             kubectl get events -A --sort-by=.lastTimestamp || true
+            for pod in $(kubectl -n ovn-kubernetes get pods -o name); do
+              kubectl -n ovn-kubernetes logs "$pod" --all-containers --tail=100 || true
+              kubectl -n ovn-kubernetes logs "$pod" --all-containers --previous --tail=100 || true
+            done
           fi
