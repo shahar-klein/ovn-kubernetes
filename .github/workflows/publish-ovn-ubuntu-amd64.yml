@@ -101,10 +101,14 @@ jobs:
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'Published %s@%s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
-  attest-index:
-    name: Attest and verify multiarch provenance
+  sign-index:
+    name: Sign the published multiarch image
     needs: publish-index
-    if: github.event_name == 'pull_request' && github.event.label.name == 'sign-nvcr-poc'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.label.name == 'sign-nvcr-poc' || github.event.label.name == 'run-kind-e2e-poc')
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
     environment: nvcr-poc
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -132,6 +136,7 @@ jobs:
           push-to-registry: true
           create-storage-record: false
       - name: Verify provenance from NVCR
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -144,11 +149,12 @@ jobs:
             --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
             --signer-digest "$GITHUB_WORKFLOW_SHA" \
             --predicate-type https://slsa.dev/provenance/v1
+          printf 'digest=%s\n' "$DIGEST" >> "$GITHUB_OUTPUT"
           printf 'Verified NVCR provenance for %s@%s\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     name: Run downstream Kind control-plane e2e
-    needs: publish-index
+    needs: sign-index
     if: github.event_name == 'pull_request' && github.event.label.name == 'run-kind-e2e-poc'
     runs-on: ubuntu-24.04
     environment: nvcr-poc
@@ -159,7 +165,7 @@ jobs:
       NET_CIDR_IPV4: 10.192.0.0/16/26,10.220.0.0/16/24
       SVC_CIDR_IPV4: 10.223.0.0/16
       OVN_IMAGE: nvcr.io/nv-ngn/sdn/ovnkube:kind-${{ github.sha }}
-      OVN_DIGEST: ${{ needs.publish-index.outputs.digest }}
+      OVN_DIGEST: ${{ needs.sign-index.outputs.digest }}
     steps:
       - name: Install Kind
         shell: bash
@@ -218,6 +224,9 @@ jobs:
           kubectl_path=$(docker exec "$node" sh -c 'command -v kubectl')
           docker cp -L "$node:$kubectl_path" "$RUNNER_TEMP/kubectl"
       - name: Prepare Kind nodes for the control-plane suite
+        env:
+          OCI_BIN: docker
+          IP_FAMILY: ipv4
         shell: bash
         run: |
           sudo modprobe openvswitch
@@ -228,6 +237,8 @@ jobs:
           index=0
           # shellcheck source=/dev/null
           source contrib/kind-common.sh
+          docker_disable_ipv6
+          coredns_patch
           nodes=$(kind_get_nodes)
           for node in $nodes; do
             kubectl label node "$node" "k8s.ovn.org/zone-name=$node" \
@@ -238,9 +249,12 @@ jobs:
             docker exec "$node" ovs-vsctl --timeout=10 show
             docker exec "$node" sh -ec 'command -v curl || { apt-get update && apt-get install -y curl; }'
           done
-      - name: Deploy OVN CNI and tracing
+      - name: Install OVN CNI and wait for readiness
         env:
           KIND_HELM_OVN_TIMEOUT: '1200'
+          KIND_OVS_ON_NODES: 'true'
+          KIND_MULTI_NET_BEFORE_OVN: 'true'
+          KIND_INSTALL_TRACING_STACK: 'false'
         shell: bash
         working-directory: contrib
         run: |
@@ -263,11 +277,18 @@ jobs:
                         - key: node-role.kubernetes.io/control-plane
                           operator: Exists
           EOF
-          ./kind-helm.sh --deploy --cluster-name "$KIND_CLUSTER_NAME" \
+          timeout --kill-after=30s 30m ./kind-helm.sh --deploy --cluster-name "$KIND_CLUSTER_NAME" \
             --kubeconfig "$KUBECONFIG" --ovn-image "$OVN_IMAGE" \
             --keep-taint --multi-network-enable --enable-tracing \
             --multicast-enabled --ovn-empty-lb-events --network-qos-enable --allow-icmp-netpol \
             --extra-values "$RUNNER_TEMP/ovn-control-plane-values.yaml"
+      - name: Deploy the tracing stack
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          # shellcheck source=/dev/null
+          source contrib/kind-common.sh
+          install_tracing_stack "$GITHUB_WORKSPACE/contrib/tracing/helm-values"
       - name: Run the downstream control-plane e2e suite
         shell: bash
         working-directory: test
