@@ -156,7 +156,7 @@ jobs:
     env:
       KIND_NODE_IMAGE: nvcr.io/nv-ngn/sdn/kind-node-doca:1.34@sha256:af0eb84759263220786a82bb6877cec2a4c455445b50ff64bdb1524792ed5260
       KIND_CLUSTER_NAME: run-kind-e2e
-      OVN_IMAGE: ovn-kube-ubuntu:${{ github.sha }}
+      OVN_IMAGE: nvcr.io/nv-ngn/sdn/ovnkube:kind-${{ github.sha }}
       OVN_DIGEST: ${{ needs.publish-index.outputs.digest }}
     steps:
       - name: Install Kind
