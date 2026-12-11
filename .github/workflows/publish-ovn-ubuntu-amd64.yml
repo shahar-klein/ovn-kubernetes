@@ -200,7 +200,7 @@ jobs:
       - name: Create the Kind control-plane test cluster
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/kind-config.yaml" <<'EOF'
+          cat > "$RUNNER_TEMP/kind-config.yaml" <<EOF
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
           networking:
@@ -208,6 +208,13 @@ jobs:
             kubeProxyMode: "none"
             podSubnet: "10.192.0.0/16"
             serviceSubnet: "10.223.0.0/16"
+          kubeadmConfigPatches:
+            - |
+              apiVersion: kubeadm.k8s.io/v1beta4
+              kind: ClusterConfiguration
+              apiServer:
+                certSANs:
+                  - "${KIND_CLUSTER_NAME}-external-load-balancer"
           nodes:
             - role: control-plane
             - role: control-plane
@@ -223,6 +230,11 @@ jobs:
           node="$KIND_CLUSTER_NAME-control-plane"
           kubectl_path=$(docker exec "$node" sh -c 'command -v kubectl')
           docker cp -L "$node:$kubectl_path" "$RUNNER_TEMP/kubectl"
+          api_server=$(kind get kubeconfig --internal --name "$KIND_CLUSTER_NAME" |
+            "$RUNNER_TEMP/kubectl" config view --kubeconfig /dev/stdin -o jsonpath='{.clusters[0].cluster.server}')
+          docker exec "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf \
+            --server "$api_server" --request-timeout=15s get --raw=/readyz
+          printf 'KIND_API_SERVER_URL=%s\n' "$api_server" >> "$GITHUB_ENV"
       - name: Prepare Kind nodes for the control-plane suite
         env:
           OCI_BIN: docker

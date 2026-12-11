@@ -434,6 +434,10 @@ command_exists() {
 }
 
 detect_apiserver_url() {
+  if [ -n "${KIND_API_SERVER_URL:-}" ]; then
+    API_URL=$KIND_API_SERVER_URL
+    return
+  fi
   # Detect API_URL used for in-cluster communication
   #
   # This will return apiserver address in format https://<node-name>:<port>
