@@ -226,7 +226,10 @@ jobs:
           kubectl taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane:NoSchedule- || true
           pod_capacities=(54 246)
           index=0
-          for node in $(kind get nodes --name "$KIND_CLUSTER_NAME"); do
+          # shellcheck source=/dev/null
+          source contrib/kind-common.sh
+          nodes=$(kind_get_nodes)
+          for node in $nodes; do
             kubectl label node "$node" "k8s.ovn.org/zone-name=$node" \
               "k8s.ovn.org/num-pods=${pod_capacities[index % 2]}" --overwrite
             index=$((index + 1))

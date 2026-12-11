@@ -1379,8 +1379,22 @@ enable_multi_net() {
   docker_create_second_disconnected_interface "underlay"  # localnet scenarios require an extra interface
 }
 
+# Kind also reports helper containers. Only return Kubernetes nodes.
 kind_get_nodes() {
-  kind get nodes --name "${KIND_CLUSTER_NAME}" | grep -v external-load-balancer
+  local provider="${KIND_EXPERIMENTAL_PROVIDER:-docker}"
+  local nodes node role
+
+  nodes=$(kind get nodes --name "${KIND_CLUSTER_NAME}") || return 1
+  while IFS= read -r node; do
+    [ -n "$node" ] || continue
+    if ! role=$("$provider" inspect --format '{{index .Config.Labels "io.x-k8s.kind.role"}}' "$node"); then
+      printf 'Could not determine the Kind role for %s\n' "$node" >&2
+      return 1
+    fi
+    case "$role" in
+      control-plane|worker) printf '%s\n' "$node" ;;
+    esac
+  done <<< "$nodes"
 }
 
 set_dnsnameresolver_images() {
