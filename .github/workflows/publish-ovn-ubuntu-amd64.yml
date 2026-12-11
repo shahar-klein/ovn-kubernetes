@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish OVN Ubuntu multiarch test image
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+permissions:
+  contents: read
+env:
+  IMAGE: nvcr.io/nv-ngn/sdn/ovnkube
+jobs:
+  publish:
+    if: >-
+      github.repository == 'shahar-klein/ovn-kubernetes' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.number == 1 &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'poc/github-ci-port' &&
+        (github.event.label.name == 'publish-nvcr-poc' || github.event.label.name == 'sign-nvcr-poc' || github.event.label.name == 'run-kind-e2e-poc')))
+    environment: nvcr-poc
+    name: Publish Ubuntu image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # Keep the tags stable when GitHub retries only the failed jobs.
+      IMAGE_TAG: ${{ matrix.arch }}.poc-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check NVCR credential is configured
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          : "${NVCR_TOKEN:?Add NVCR_POC_TOKEN to the nvcr-poc environment}"
+      - name: Build and push Ubuntu 24.04 OVN image
+        id: image
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/docker-build@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        with:
+          image: ${{ env.IMAGE }}
+          tags: ${{ env.IMAGE_TAG }}
+          context: .
+          dockerfile: dist/images/Dockerfile.ubuntu.nv
+          buildkit-config: ''
+          platforms: linux/${{ matrix.arch }}
+          push: 'true'
+          registry: nvcr.io
+          username: '$oauthtoken'
+          password: ${{ secrets.NVCR_POC_TOKEN }}
+          build-args: |
+            BASE_IMAGE=ubuntu:24.04
+            OVS_SOURCE=doca
+            OVN_SOURCE=uca
+      - name: Report published digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        shell: bash
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Published %s:%s@%s\n' "$IMAGE" "$IMAGE_TAG" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-index:
+    name: Publish Ubuntu multiarch manifest
+    needs: publish
+    environment: nvcr-poc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      # Track shared DSX support for combining images from separate native jobs.
+      - name: Publish and verify the NVCR manifest
+        id: manifest
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+          tag="$IMAGE:multi.poc-$GITHUB_RUN_ID"
+          docker buildx imagetools create --tag "$tag" \
+            "$IMAGE:amd64.poc-$GITHUB_RUN_ID" \
+            "$IMAGE:arm64.poc-$GITHUB_RUN_ID"
+          docker buildx imagetools inspect --raw "$tag" | jq -e '
+            [.manifests[].platform
+             | select(.os == "linux")
+             | .architecture] | sort == ["amd64", "arm64"]
+          '
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published %s@%s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  sign-index:
+    name: Sign the published multiarch image
+    needs: publish-index
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.label.name == 'sign-nvcr-poc' || github.event.label.name == 'run-kind-e2e-poc')
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+    environment: nvcr-poc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.publish-index.outputs.digest }}
+    steps:
+      - name: Log in to NVCR
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          : "${NVCR_TOKEN:?Add NVCR_POC_TOKEN to nvcr-poc}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+      # Use the same provenance action as the shared DSX workflow.
+      - name: Publish build provenance to NVCR
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify provenance from NVCR
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --bundle-from-oci \
+            --repo "$GITHUB_REPOSITORY" \
+            --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
+            --signer-digest "$GITHUB_WORKFLOW_SHA" \
+            --predicate-type https://slsa.dev/provenance/v1
+          printf 'digest=%s\n' "$DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'Verified NVCR provenance for %s@%s\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Run downstream Kind control-plane e2e
+    needs: sign-index
+    if: github.event_name == 'pull_request' && github.event.label.name == 'run-kind-e2e-poc'
+    runs-on: ubuntu-24.04
+    environment: nvcr-poc
+    timeout-minutes: 240
+    env:
+      KIND_NODE_IMAGE: nvcr.io/nv-ngn/sdn/kind-node-doca:1.34@sha256:af0eb84759263220786a82bb6877cec2a4c455445b50ff64bdb1524792ed5260
+      KIND_CLUSTER_NAME: run-kind-e2e
+      NET_CIDR_IPV4: 10.192.0.0/16/26,10.220.0.0/16/24
+      SVC_CIDR_IPV4: 10.223.0.0/16
+      OVN_IMAGE: nvcr.io/nv-ngn/sdn/ovnkube:kind-${{ github.sha }}
+      OVN_DIGEST: ${{ needs.sign-index.outputs.digest }}
+    steps:
+      - name: Install Kind
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          url=https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          curl --fail --silent --show-error --location --retry 3 -o kind "$url"
+          checksum=$(curl --fail --silent --show-error --location --retry 3 "$url.sha256sum" | awk '{print $1}')
+          [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  kind\n' "$checksum" | sha256sum --check
+          chmod +x kind
+          printf '%s\n' "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Pull the pinned node image and published OVN image from NVCR
+        env:
+          NVCR_TOKEN: ${{ secrets.NVCR_POC_TOKEN }}
+        shell: bash
+        run: |
+          : "${NVCR_TOKEN:?Add NVCR_POC_TOKEN to nvcr-poc}"
+          printf '%s' "$NVCR_TOKEN" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+          trap 'docker logout nvcr.io' EXIT
+          docker pull --platform linux/amd64 "$KIND_NODE_IMAGE"
+          [[ "$OVN_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull --platform linux/amd64 "$IMAGE@$OVN_DIGEST"
+          docker tag "$IMAGE@$OVN_DIGEST" "$OVN_IMAGE"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: test/e2e/go.mod
+          cache-dependency-path: test/e2e/go.sum
+      - name: Create the Kind control-plane test cluster
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/kind-config.yaml" <<EOF
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            kubeProxyMode: "none"
+            podSubnet: "10.192.0.0/16"
+            serviceSubnet: "10.223.0.0/16"
+          kubeadmConfigPatches:
+            - |
+              apiVersion: kubeadm.k8s.io/v1beta4
+              kind: ClusterConfiguration
+              apiServer:
+                certSANs:
+                  - "${KIND_CLUSTER_NAME}-external-load-balancer"
+          nodes:
+            - role: control-plane
+            - role: control-plane
+            - role: control-plane
+            - role: worker
+            - role: worker
+          EOF
+          export KUBECONFIG="$RUNNER_TEMP/run-kind-e2e.kubeconfig"
+          printf 'KUBECONFIG=%s\n' "$KUBECONFIG" >> "$GITHUB_ENV"
+          # Node readiness depends on OVN installing the CNI in the next step.
+          kind create cluster --name "$KIND_CLUSTER_NAME" --image "$KIND_NODE_IMAGE" \
+            --config "$RUNNER_TEMP/kind-config.yaml" --kubeconfig "$KUBECONFIG"
+          node="$KIND_CLUSTER_NAME-control-plane"
+          kubectl_path=$(docker exec "$node" sh -c 'command -v kubectl')
+          docker cp -L "$node:$kubectl_path" "$RUNNER_TEMP/kubectl"
+          api_server=$(kind get kubeconfig --internal --name "$KIND_CLUSTER_NAME" |
+            "$RUNNER_TEMP/kubectl" config view --kubeconfig /dev/stdin -o jsonpath='{.clusters[0].cluster.server}')
+          docker exec "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf \
+            --server "$api_server" --request-timeout=15s get --raw=/readyz
+          printf 'KIND_API_SERVER_URL=%s\n' "$api_server" >> "$GITHUB_ENV"
+      - name: Prepare Kind nodes for the control-plane suite
+        env:
+          OCI_BIN: docker
+          IP_FAMILY: ipv4
+        shell: bash
+        run: |
+          sudo modprobe openvswitch
+          sudo modprobe sctp
+          kubectl label nodes -l node-role.kubernetes.io/control-plane k8s.ovn.org/ovnkube-db=true --overwrite
+          kubectl taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane:NoSchedule- || true
+          pod_capacities=(54 246)
+          index=0
+          # shellcheck source=/dev/null
+          source contrib/kind-common.sh
+          docker_disable_ipv6
+          coredns_patch
+          nodes=$(kind_get_nodes)
+          for node in $nodes; do
+            kubectl label node "$node" "k8s.ovn.org/zone-name=$node" \
+              "k8s.ovn.org/num-pods=${pod_capacities[index % 2]}" --overwrite
+            index=$((index + 1))
+            docker exec "$node" systemctl disable --now firewalld
+            docker exec "$node" systemctl start openvswitch-switch
+            docker exec "$node" ovs-vsctl --timeout=10 show
+            docker exec "$node" sh -ec 'command -v curl || { apt-get update && apt-get install -y curl; }'
+          done
+      - name: Install OVN CNI and wait for readiness
+        env:
+          KIND_HELM_OVN_TIMEOUT: '1200'
+          KIND_OVS_ON_NODES: 'true'
+          KIND_MULTI_NET_BEFORE_OVN: 'true'
+          KIND_INSTALL_TRACING_STACK: 'false'
+        shell: bash
+        working-directory: contrib
+        run: |
+          cat > "$RUNNER_TEMP/ovn-control-plane-values.yaml" <<'EOF'
+          tags:
+            ovs-node: false
+          global:
+            enableAdminNetworkPolicy: true
+            enableEgressIp: true
+            enableEgressQos: true
+            clusterDefaultNad: default/ovn-primary
+            enablePodHostPort: true
+          ovnkube-control-plane:
+            replicas: 3
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                    - matchExpressions:
+                        - key: node-role.kubernetes.io/control-plane
+                          operator: Exists
+          EOF
+          timeout --kill-after=30s 30m ./kind-helm.sh --deploy --cluster-name "$KIND_CLUSTER_NAME" \
+            --kubeconfig "$KUBECONFIG" --ovn-image "$OVN_IMAGE" \
+            --keep-taint --multi-network-enable --enable-tracing \
+            --multicast-enabled --ovn-empty-lb-events --network-qos-enable --allow-icmp-netpol \
+            --extra-values "$RUNNER_TEMP/ovn-control-plane-values.yaml"
+      - name: Deploy the tracing stack
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          # shellcheck source=/dev/null
+          source contrib/kind-common.sh
+          install_tracing_stack "$GITHUB_WORKSPACE/contrib/tracing/helm-values"
+      - name: Run the downstream control-plane e2e suite
+        shell: bash
+        working-directory: test
+        env:
+          JOB_NAME: control-plane-helm-kind
+          E2E_CP_DOWNSTREAM_HOOK: ./scripts/e2e-cp-nvidia-overrides.sh
+          ENABLE_MULTI_NET: 'true'
+          PLATFORM_IPV4_SUPPORT: 'true'
+          PLATFORM_IPV6_SUPPORT: 'false'
+          KIND_ENABLE_INTERCONNECT: 'true'
+          OVN_ENABLE_INTERCONNECT: 'true'
+          OVN_HA: 'false'
+          OVN_GATEWAY_MODE: shared
+        run: |
+          export E2E_REPORT_DIR="$PWD/_artifacts"
+          mkdir -p "$E2E_REPORT_DIR"
+          E2E_REPORT_PREFIX=control-plane-helm-kind_ ./scripts/e2e-cp.sh
+          WHAT=Serial E2E_REPORT_PREFIX=control-plane-helm-kind_serial_ ./scripts/e2e-cp.sh Serial "Pod hostPort"
+      - name: Upload control-plane test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-control-plane-e2e
+          path: test/_artifacts
+          if-no-files-found: ignore
+      - name: Show cluster state on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -n "${KUBECONFIG:-}" && -s "$KUBECONFIG" ]]; then
+            kubectl get nodes -o wide || true
+            kubectl get pods -A -o wide || true
+            kubectl get events -A --sort-by=.lastTimestamp || true
+            for pod in $(kubectl -n ovn-kubernetes get pods -o name); do
+              kubectl -n ovn-kubernetes logs "$pod" --all-containers --tail=100 || true
+              kubectl -n ovn-kubernetes logs "$pod" --all-containers --previous --tail=100 || true
+            done
+          fi

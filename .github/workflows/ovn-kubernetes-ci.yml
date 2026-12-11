@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+name: OVN-Kubernetes CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.check.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - name: Verify third-party licenses
+            target: licenses
+          - name: Verify API reference
+            target: api-reference
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - if: matrix.check.target == 'licenses'
+        name: Verify third-party licenses
+        run: make -C go-controller verify-third-party-licenses
+      - if: matrix.check.target == 'api-reference'
+        name: Verify generated API reference
+        run: make -C docs verify-api-reference
+
+  make-check-policy:
+    name: Check Make-Check skip request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.checkbox.outputs.skip }}
+    steps:
+      - id: checkbox
+        name: Read PR description checkbox
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          skip=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            grep -Eiq $'^[ \t]*- \\[x\\][ \t]+Skip make check[ \t]*\r?$' <<< "$PR_BODY"; then
+            skip=true
+            echo 'Make-Check skipped by the PR description checkbox.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+  make-check:
+    needs: make-check-policy
+    if: needs.make-check-policy.outputs.skip == 'false'
+    name: Make check (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - name: Run downstream test harness
+        # Shared DSX go-test runs go test directly. Track support for the
+        # repo harness, which handles root-only packages and Ginkgo reports.
+        working-directory: go-controller
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          go list -buildvcs=false -mod=vendor -f '{{if len .TestGoFiles}}{{.ImportPath}}{{end}}' \
+            ./cmd/... ./pkg/... ./hybrid-overlay/... | sed '/^$/d' | LC_ALL=C sort > "$RUNNER_TEMP/ovn-packages"
+          test -s "$RUNNER_TEMP/ovn-packages"
+          packages=$(split -n "l/$((SHARD + 1))/11" "$RUNNER_TEMP/ovn-packages" | paste -sd ' ' -)
+          test -n "$packages"
+          make check CONTAINER_RUNNABLE=1 CGO_ENABLED=1 PKGS="$packages"
+
+
+  compile:
+    name: Make OVN-Kubernetes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go-controller/go.mod
+          cache-dependency-path: go-controller/go.sum
+      - name: Compile binaries
+        working-directory: go-controller
+        shell: bash
+        run: |
+          make build 2>&1 | tee make.log
+          _output/go/bin/ovnkube --version
+      - name: Lint and check formatting
+        working-directory: go-controller
+        # Track shared DSX support for the repository's pinned lint wrapper
+        # and formatting checks. The downstream job calls these Make targets.
+        run: |
+          make lint CONTAINER_RUNNABLE=1
+          make gofmt CONTAINER_RUNNABLE=1
+      - name: Upload compile log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: make-ovn-kubernetes
+          path: go-controller/make.log
+          if-no-files-found: ignore
+
+
+  build-ubuntu-2404:
+    name: Build Ubuntu 24.04 OVN image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with public OVN and OVS packages
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/docker-build@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        with:
+          image: ovn-kube-ubuntu
+          tags: ci
+          context: .
+          dockerfile: dist/images/Dockerfile.ubuntu.nv
+          buildkit-config: ''
+          platforms: linux/${{ matrix.arch }}
+          push: 'false'
+          load: 'true'
+          # Follow the downstream public-package path for main. Track the
+          # private FIPS base, package pins, and BuildKit secret separately.
+          build-args: |
+            BASE_IMAGE=ubuntu:24.04
+            OVS_SOURCE=doca
+            OVN_SOURCE=uca
+      - name: Confirm the image is available locally
+        run: docker image inspect ovn-kube-ubuntu:ci --format '{{.Os}}/{{.Architecture}}' | grep -Fx linux/${{ matrix.arch }}

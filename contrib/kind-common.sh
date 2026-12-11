@@ -434,6 +434,10 @@ command_exists() {
 }
 
 detect_apiserver_url() {
+  if [ -n "${KIND_API_SERVER_URL:-}" ]; then
+    API_URL=$KIND_API_SERVER_URL
+    return
+  fi
   # Detect API_URL used for in-cluster communication
   #
   # This will return apiserver address in format https://<node-name>:<port>
@@ -1163,7 +1167,9 @@ kubectl_wait_pods() {
       ;;
     *)
       wait_for_ovn_daemonset ovnkube-node true ${endtime}
-      wait_for_ovn_daemonset ovs-node true ${endtime}
+      if [ "${KIND_OVS_ON_NODES:-false}" != true ]; then
+        wait_for_ovn_daemonset ovs-node true ${endtime}
+      fi
       ;;
   esac
 
@@ -1379,8 +1385,61 @@ enable_multi_net() {
   docker_create_second_disconnected_interface "underlay"  # localnet scenarios require an extra interface
 }
 
+install_tracing_stack() {
+  local tracing_values_dir="$1"
+  local TRACING_NAMESPACE="${TRACING_NAMESPACE:-monitoring}"
+  local TRACING_TEMPO_CHART_VERSION="${TRACING_TEMPO_CHART_VERSION:-1.23.2}"
+  local TRACING_OTEL_COLLECTOR_CHART_VERSION="${TRACING_OTEL_COLLECTOR_CHART_VERSION:-0.111.1}"
+  local TRACING_GRAFANA_CHART_VERSION="${TRACING_GRAFANA_CHART_VERSION:-8.6.4}"
+  local tempo_values="${tracing_values_dir}/tempo-values.yaml"
+  local otel_collector_values="${tracing_values_dir}/otel-collector-values.yaml"
+  local grafana_values="${tracing_values_dir}/grafana-values.yaml"
+
+  kubectl get namespace "${TRACING_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${TRACING_NAMESPACE}"
+
+  helm repo add grafana https://grafana.github.io/helm-charts >/dev/null 2>&1 || true
+  helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts >/dev/null 2>&1 || true
+  helm repo update
+
+  for values_file in "${tempo_values}" "${otel_collector_values}" "${grafana_values}"; do
+    if [ ! -f "${values_file}" ]; then
+      echo "Tracing values file ${values_file} does not exist"
+      exit 1
+    fi
+  done
+
+  helm upgrade --install tempo grafana/tempo \
+    --namespace "${TRACING_NAMESPACE}" \
+    --version "${TRACING_TEMPO_CHART_VERSION}" \
+    -f "${tempo_values}"
+
+  helm upgrade --install otel-collector open-telemetry/opentelemetry-collector \
+    --namespace "${TRACING_NAMESPACE}" \
+    --version "${TRACING_OTEL_COLLECTOR_CHART_VERSION}" \
+    -f "${otel_collector_values}"
+
+  helm upgrade --install grafana grafana/grafana \
+    --namespace "${TRACING_NAMESPACE}" \
+    --version "${TRACING_GRAFANA_CHART_VERSION}" \
+    -f "${grafana_values}"
+}
+
+# Kind also reports helper containers. Only return Kubernetes nodes.
 kind_get_nodes() {
-  kind get nodes --name "${KIND_CLUSTER_NAME}" | grep -v external-load-balancer
+  local provider="${KIND_EXPERIMENTAL_PROVIDER:-docker}"
+  local nodes node role
+
+  nodes=$(kind get nodes --name "${KIND_CLUSTER_NAME}") || return 1
+  while IFS= read -r node; do
+    [ -n "$node" ] || continue
+    if ! role=$("$provider" inspect --format '{{index .Config.Labels "io.x-k8s.kind.role"}}' "$node"); then
+      printf 'Could not determine the Kind role for %s\n' "$node" >&2
+      return 1
+    fi
+    case "$role" in
+      control-plane|worker) printf '%s\n' "$node" ;;
+    esac
+  done <<< "$nodes"
 }
 
 set_dnsnameresolver_images() {

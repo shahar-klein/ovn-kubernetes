@@ -33,9 +33,6 @@ set_default_params() {
   ENABLE_TRACING=${ENABLE_TRACING:-false}
   TRACING_NAMESPACE=${TRACING_NAMESPACE:-monitoring}
 
-  TRACING_TEMPO_CHART_VERSION=${TRACING_TEMPO_CHART_VERSION:-1.23.2}
-  TRACING_OTEL_COLLECTOR_CHART_VERSION=${TRACING_OTEL_COLLECTOR_CHART_VERSION:-0.111.1}
-  TRACING_GRAFANA_CHART_VERSION=${TRACING_GRAFANA_CHART_VERSION:-8.6.4}
 }
 
 usage() {
@@ -665,41 +662,6 @@ skip_ovn_image_build_load() {
     [ "${DPU_MODE}" != "none" ] && [ "${#OVN_HELM_EXTRA_VALUES[@]}" -gt 0 ] && [ "${OVN_IMAGE}" == "local" ]
 }
 
-install_tracing_stack() {
-  local tracing_values_dir="${DIR}/tracing/helm-values"
-  local tempo_values="${tracing_values_dir}/tempo-values.yaml"
-  local otel_collector_values="${tracing_values_dir}/otel-collector-values.yaml"
-  local grafana_values="${tracing_values_dir}/grafana-values.yaml"
-
-  kubectl get namespace "${TRACING_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${TRACING_NAMESPACE}"
-
-  helm repo add grafana https://grafana.github.io/helm-charts >/dev/null 2>&1 || true
-  helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts >/dev/null 2>&1 || true
-  helm repo update
-
-  for values_file in "${tempo_values}" "${otel_collector_values}" "${grafana_values}"; do
-    if [ ! -f "${values_file}" ]; then
-      echo "Tracing values file ${values_file} does not exist"
-      exit 1
-    fi
-  done
-
-  helm upgrade --install tempo grafana/tempo \
-    --namespace "${TRACING_NAMESPACE}" \
-    --version "${TRACING_TEMPO_CHART_VERSION}" \
-    -f "${tempo_values}"
-
-  helm upgrade --install otel-collector open-telemetry/opentelemetry-collector \
-    --namespace "${TRACING_NAMESPACE}" \
-    --version "${TRACING_OTEL_COLLECTOR_CHART_VERSION}" \
-    -f "${otel_collector_values}"
-
-  helm upgrade --install grafana grafana/grafana \
-    --namespace "${TRACING_NAMESPACE}" \
-    --version "${TRACING_GRAFANA_CHART_VERSION}" \
-    -f "${grafana_values}"
-}
-
 create_ovn_kubernetes() {
     cd ${DIR}/../helm/ovn-kubernetes
     value_file="values-single-node-zone.yaml"
@@ -913,6 +875,9 @@ else
   build_ovn_image
 fi
 detect_apiserver_url
+if [ "$ENABLE_MULTI_NET" == true ] && [ "${KIND_MULTI_NET_BEFORE_OVN:-false}" == true ]; then
+  enable_multi_net
+fi
 if ! skip_ovn_image_build_load; then
   install_ovn_image
 fi
@@ -946,10 +911,16 @@ fi
 if [ "${DPU_MODE}" != "host" ]; then
   install_ovs_tools_on_nodes
 fi
+# Refresh on upgrades where the locally loaded tag may be unchanged.
+# On a first install, deleting new pods can block before the CNI is ready.
+refresh_existing_ovn=false
+if [ "$KIND_CREATE" == false ] && [ "$KIND_LOCAL_REGISTRY" == false ] &&
+    helm status ovn-kubernetes >/dev/null 2>&1; then
+  refresh_existing_ovn=true
+fi
 create_ovn_kubernetes
 
-# --deploy: helm sees no spec diff (same OVN_IMAGE tag), so refresh pods manually.
-if [ "$KIND_CREATE" == false ] && [ "$KIND_LOCAL_REGISTRY" == false ]; then
+if [ "$refresh_existing_ovn" == true ]; then
   refresh_ovn_pods
 fi
 
@@ -959,7 +930,7 @@ if [ "$KIND_INSTALL_INGRESS" == true ]; then
   install_ingress
 fi
 
-if [ "$ENABLE_MULTI_NET" == true ]; then
+if [ "$ENABLE_MULTI_NET" == true ] && [ "${KIND_MULTI_NET_BEFORE_OVN:-false}" != true ]; then
   enable_multi_net
 fi
 
@@ -975,8 +946,8 @@ if [ "$OVN_UPLINK_BRIDGE" == true ]; then
   configure_kind_uplink_bridge
 fi
 
-if [ "$ENABLE_TRACING" == true ]; then
-  install_tracing_stack
+if [ "$ENABLE_TRACING" == true ] && [ "${KIND_INSTALL_TRACING_STACK:-true}" == true ]; then
+  install_tracing_stack "${DIR}/tracing/helm-values"
 fi
 
 if [ "$OVN_ENABLE_DNSNAMERESOLVER" == true ]; then
